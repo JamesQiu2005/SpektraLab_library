@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Version** | 0.3.1: `abi` 1, library `schema` 3 (`sdk.version` reports them) |
+| **Version** | 0.4.0: `abi` 1, library `schema` 3 (`sdk.version` reports them) |
 | **Transports** | the C ABI in `include/spklib/spklib.h`, and `spklib-host` over stdio. One method table serves both |
 | **Licence** | MIT, like the rest of this repository |
 | **Used by** | SpektraLab 2.0, which bundles `spklib-host` as a helper; see its `API-SPEC-library-helper.md` for how the app runs its library on this API |
@@ -26,6 +26,10 @@ file is gone and never touches a file, and the kind `pair` for a `.spektrapair` 
 description file, listed as a row like any picture). A 0.3.0 helper opens the
 same libraries; it calls such a row `other`.
 
+**0.4.0** (schema 3 unchanged, abi still 1: additions only): `variant.delete`, and the rating and
+colour-tag filter keys match an image when **any** of its present variants matches, not only the
+primary (see "Variants" below). A 0.3.x helper opens the same libraries.
+
 
 One surface, two transports:
 
@@ -45,7 +49,7 @@ One surface, two transports:
 `spklib-host probe <catalog>` and `spklib-host call <method> '<params>'`.
 
 Error codes: `not_found`, `invalid_params`, `read_only`, `conflict`, `source_busy`, `unsupported`,
-`exists`, `in_use`, `ambiguous`, `cross_volume`, `io`, `internal`, `unknown_method`.
+`exists`, `in_use`, `ambiguous`, `cross_volume`, `io`, `internal`, `unknown_method`, `last_variant` (0.4.0).
 
 Handles: `library.create`, `library.open`, `capture_one.link` and `capture_one.copy` return `{"library": "L1", "info": …}`.
 Every method marked *L* below takes that handle as `library`. Opening a library that is already open
@@ -71,7 +75,7 @@ times are UTC (`…Z`).
 | `library.sync` | L | `force`?, `source`? (the catalog's new place) | per table `{added, updated, unchanged, removed}`, `collections.parents_repaired`, `album_members`, `warnings`, `ms`; or `{skipped: true}` | the mirror |
 | `collections.list` | L | `include_removed`? | `collections[]`: `uuid`, `parent`, `kind`, `name`, `title` (the name, or a folder's own name where Capture One stores none), `position`, `origin`, `editable` (SpektraLab's albums, groups, projects, smart albums only), `created_at` (UTC; a Capture One Recent Imports album's is its import time), `image_count` (null when not computable), `folder`, `criteria`, `supported` | |
 | `images.list` | L | `collection`?, `recursive`? (folders), `filter`?, `images`? (uuids), `sort` (`captured` `imported` `name` `rating` `added`), `descending`?, `offset`?, `limit`?, `include_trashed`?, `include_removed`?, `check_files`?, `full`? | `total`, `offset`, `images[]`: `uuid`, `path`, `file_name`, `kind`, `rating`, `color_tag`, `trashed`, `captured_local`, `origin`, `variants[] {uuid, position, rating, color_tag, edit_revision, origin}`, `exists`?, and with `full` the EXIF (`camera {make, model, lens}`, `exposure {…}`), size, `imported_at`, `added_at` and `described` | |
-| `images.facets` | L | as `images.list`: `collection`?, `recursive`?, `filter`?, `include_trashed`? | `total`, `rating[] {value, count}`, `color_tag[]`, `kind[]`, `captured {years[], months[], days[], undated}`, `camera[] {value (model), make, count}`, `lens[]`, `keyword[]`, `edited {yes, no}`, `undescribed`. Each facet is counted with every filter key but its own | |
+| `images.facets` | L | as `images.list`: `collection`?, `recursive`?, `filter`?, `include_trashed`? | `total`, `rating[] {value, count}`, `color_tag[]`, `kind[]`, `captured {years[], months[], days[], undated}`, `camera[] {value (model), make, count}`, `lens[]`, `keyword[]`, `edited {yes, no}`, `undescribed`. Each facet is counted with every filter key but its own. Counts are images; `rating` and `color_tag` count an image under each value one of its present variants has, so they may add up to more than `total` (0.4.0) | |
 | `images.describe` | L | `items[] {image, metadata}` (the `images.add` metadata keys) | `updated`, `results[] {image, error?}`. Fills what is given; `read_only` per item for Capture One's | SpektraLab's rows |
 | `image.get` | L | `image` | one image (full, with `exists`), `variants[]` with `local`, `capture_one {rating, color_tag, metadata, geometry, adjusted}` (a mirror's Capture One columns; in a copy, Capture One's values at the copy or last update), `edit_revision`, `albums[]` | |
 | `images.lookup` | L | `paths[]` | `results[] {path, found, match {image, variant, origin_state}}` | |
@@ -84,6 +88,7 @@ times are UTC (`…Z`).
 | `images.trash` | L | `images[]`, `trashed` true / false / null | `updated`, `files_moved: false` | override |
 | `images.remove` | L | `images[]` | `removed`, `refused[] {image, code}` (`not_found`; `read_only` for Capture One's; `file_present` while the file is still there), `files_moved: false`. The rows go with their variants, edits, keywords and album places (0.3.1) | rows only, never files |
 | `variant.create` | L | `image`, `from_variant`? | `variant`, `position`, `edit_copied` | variant |
+| `variant.delete` | L | `variant` | `variant`, `image`, `deleted: true`, `files_moved: false`. The variant's row, edit and keywords go; the image, its file and its album places stay. `read_only` for one of Capture One's (in a mirror), `last_variant` for the image's last present variant, `not_found`, `invalid_params` (0.4.0) | variant, never a file |
 | `images.add` | L | `items[]`: path or `{path, metadata}`; `mode` `reference`/`copy`; `collection`? (a SpektraLab album); `destination`? (relative folder for copies); `recent_import`? (default true); `recent_import_at`? (a UTC ISO 8601 time, `2025-11-05T04:39:00Z` or with an offset; `invalid_params` otherwise; ignored when `recent_import` is false) | `added`, `results[] {path, image, variant, existing, stored_at?, error?}`, `recent_import`? (the new Recent Imports album; in a Capture One mirror it goes under a Recent Imports row of SpektraLab's beside Capture One's, made the first time). With `recent_import_at` the album's `created_at` is that time and its name that time as `yyyy-MM-dd HH:mm` in this Mac's local zone; the albums are numbered (`position`) oldest first and the newest 20 by `created_at` are kept, so old imports added in any order keep the 20 newest. An import older than all 20 kept is trimmed at once and `recent_import` is absent. Without it the album is made now | rows; files only with `copy`, never overwriting |
 | `collection.create` | L | `kind` (album/group/project/smart_album), `name`, `parent`?, `criteria`? (an `images.list` filter) | `collection` | |
 | `collection.update` | L | `collection`, `name`? `parent`? `criteria`? `position`? | | |
@@ -104,6 +109,27 @@ Filter keys: `min_rating`, `max_rating`, `ratings[]` (any of), `color_tags[]`, `
 `movie` `pair` `other`; `pair` since 0.3.1), `text` (file or display name), `captured_from`, `captured_to` (`YYYY-MM-DD[THH:MM:SS]`,
 half-open), `camera_model`, `camera_models[]` and `lenses[]` (any of; `null` in the list is "not known"),
 `keywords[]` (any of), `has_edit`, `described`.
+
+## Variants (0.4.0)
+
+An image has one or more variants (Capture One's, or SpektraLab's from `variant.create`), each with its own
+rating, colour tag, keywords and edit. `images.list` returns one row per image with its present variants in
+`variants[]`, ordered by `position`; `total` and every count are images.
+
+- **The primary** is the image's first present variant by `position`. It gives the row's `rating` and
+  `color_tag`, the `rating` sort, `images.lookup`'s `variant` and `meta.set {images}`'s target.
+- **Filters**: `min_rating`, `max_rating`, `ratings[]` and `color_tags[]` match an image when one of its
+  present variants matches all of them (4 stars and purple is one variant that is both). An image with no
+  present variant is judged as 0 stars and no tag, as before. `keywords[]` still tests the primary's
+  keywords and `has_edit` any variant's edit, as in 0.3.x. A smart album's criteria are the same filter.
+- **Positions** are not renumbered when a variant is deleted: the others keep their numbers and order, the
+  next one becomes the primary (Capture One's behaviour), and a gap can appear (`1, 3`). Show a variant's
+  ordinal in `variants[]` ("2 / 3"), not its `position`, and key it by `uuid`. `variant.create` takes one past
+  the highest position left.
+- **A copy**: a copied variant SpektraLab deleted stays deleted at `capture_one.update`
+  (`variants.deleted_in_spektralab`), as an album does.
+- **Reserved**: `variant.move {variant, position}` (promote/demote) is not implemented; nothing above relies
+  on positions being 1..n, so it may renumber.
 
 ## Watched folders (0.2.0)
 

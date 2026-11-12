@@ -120,6 +120,8 @@ encoding) and returns `revision + 1`. A `base_revision` that is not the current 
 `conflict` with the current revision, so two windows, or the app and the CLI, cannot overwrite each
 other silently. `variant.create {image, from_variant}` makes a SpektraLab variant with a copy of an
 edit: the way to keep two prints of one negative.
+`variant.delete {variant}` (0.4.0) removes one variant with its edit and keywords, never a file and
+never the image's last present variant; the others keep their positions, and the next becomes the primary.
 
 Migrating today's sidecars is the app's job, and is one call per frame. `images.lookup {paths}` finds
 the variant for a file, then `edit.put` stores its `Sidecar.load(for:)` with `base_revision: 0`.

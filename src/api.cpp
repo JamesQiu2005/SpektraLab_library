@@ -51,6 +51,7 @@ const std::map<std::string, Method>& table() {
         {"images.trash", {true, true, "SpektraLab's trash flag on images (no file is moved)"}},
         {"images.remove", {true, true, "forget SpektraLab's images whose file is gone (no file is touched)"}},
         {"variant.create", {true, true, "a new SpektraLab variant of an image, optionally copying an edit"}},
+        {"variant.delete", {true, true, "delete one variant with its edit and keywords (never a file, never the last)"}},
         {"images.add", {true, true, "add files to a SpektraLab library, by reference or by copy"}},
         {"collection.create", {true, true, "a SpektraLab album, group, project or smart album"}},
         {"collection.update", {true, true, "rename, move or re-criteria a SpektraLab collection"}},
@@ -243,6 +244,7 @@ Json Context::call(const std::string& method, const Json& params_in) {
     if (method == "images.trash") return l.set_trashed(params);
     if (method == "images.remove") return l.remove_images(params);
     if (method == "variant.create") return l.variant_create(params);
+    if (method == "variant.delete") return l.variant_delete(params);
     if (method == "images.add") return l.add_images(params);
     if (method == "collection.create") return l.collection_create(params);
     if (method == "collection.update") return l.collection_update(params);

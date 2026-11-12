@@ -1111,15 +1111,38 @@ const char* kRating = "COALESCE(pv.rating, pv.origin_rating, 0)";
 const char* kColor = "NULLIF(COALESCE(pv.color_tag, pv.origin_color_tag, 0), 0)";
 const char* kTrashed = "COALESCE(i.trashed, i.origin_trashed)";
 
+/// The filter's rating and colour-tag keys as one condition on the variant
+/// `v` (0.4.0), "" if it has none. They are a variant's, so a variant matches
+/// when it matches all of them: 4 stars and purple is one variant that is
+/// both, not one 4-star variant and another purple one. Integers only, so
+/// they are written into the SQL rather than bound.
+std::string variant_match(const Json& f, const std::string& v) {
+    const std::string rating = "COALESCE(" + v + ".rating, " + v + ".origin_rating, 0)";
+    const std::string color = "COALESCE(" + v + ".color_tag, " + v + ".origin_color_tag, 0)";
+    std::string m;
+    auto add = [&](const std::string& c) { m += (m.empty() ? "" : " AND ") + c; };
+    auto in = [&](const char* key) {
+        std::string s;
+        for (auto& x : f[key]) s += (s.empty() ? "" : ",") + std::to_string(x.get<int64_t>());
+        return "(" + s + ")";
+    };
+    auto listed = [&](const char* key) { return f.contains(key) && f[key].is_array() && !f[key].empty(); };
+    if (f.contains("min_rating")) add(rating + " >= " + std::to_string(f["min_rating"].get<int64_t>()));
+    if (f.contains("max_rating")) add(rating + " <= " + std::to_string(f["max_rating"].get<int64_t>()));
+    if (listed("ratings")) add(rating + " IN " + in("ratings"));
+    if (listed("color_tags")) add(color + " IN " + in("color_tags"));
+    return m;
+}
+
 void apply_filter(Where& w, const Json& f) {
     if (!f.is_object()) return;
-    if (f.contains("min_rating")) w.add(std::string(kRating) + " >= ?", Val(f["min_rating"].get<int64_t>()));
-    if (f.contains("max_rating")) w.add(std::string(kRating) + " <= ?", Val(f["max_rating"].get<int64_t>()));
-    if (f.contains("color_tags") && f["color_tags"].is_array() && !f["color_tags"].empty()) {
-        std::string in;
-        for (auto& c : f["color_tags"]) in += (in.empty() ? "" : ",") + std::to_string(c.get<int64_t>());
-        w.add(std::string("COALESCE(") + kColor + ", 0) IN (" + in + ")");
-    }
+    // Rating and colour tag match an image when any of its present variants
+    // matches (0.4.0; the primary alone before), so a variant is found by its
+    // own stars. Still one row per image. An image with no present variant
+    // is judged as before, by the primary's absent values (0 stars, no tag).
+    if (std::string m = variant_match(f, "av"); !m.empty())
+        w.add("EXISTS (SELECT 1 FROM variant av WHERE av.image_id = i.id AND av.origin_state = 'present' AND " + m +
+              ") OR (pv.id IS NULL AND " + variant_match(f, "pv") + ")");
     if (f.contains("kinds") && f["kinds"].is_array() && !f["kinds"].empty()) {
         std::string in;
         for (auto& k : f["kinds"]) {
@@ -1164,11 +1187,6 @@ void apply_filter(Where& w, const Json& f) {
     };
     any_of("camera_models", "i.camera_model");
     any_of("lenses", "i.lens");
-    if (f.contains("ratings") && f["ratings"].is_array() && !f["ratings"].empty()) {
-        std::string in;
-        for (auto& r : f["ratings"]) in += (in.empty() ? "" : ",") + std::to_string(r.get<int64_t>());
-        w.add(std::string(kRating) + " IN (" + in + ")");
-    }
     if (f.contains("keywords") && f["keywords"].is_array() && !f["keywords"].empty()) {
         std::string in;
         for (auto& k : f["keywords"]) {
@@ -1750,6 +1768,56 @@ Json Library::variant_create(const Json& params) {
     }
     t.commit();
     return {{"variant", uuid}, {"position", pos}, {"edit_copied", copied}};
+}
+
+/// Delete one variant (0.4.0): its row, its edit and its keywords. Never a
+/// file, and never the image: album places are the image's (collection_image
+/// has no variant), so they stay. Refused for one of Capture One's in a
+/// mirror (`read_only`, as every write to Capture One's rows is) and for the
+/// image's last present variant (`last_variant`: an image is never left
+/// without one; the image itself is the trash's business).
+///
+/// Positions are not renumbered. The others keep theirs and their order, so
+/// the next present one by position is the primary (`kPrimary`), as Capture
+/// One's next variant becomes its pick. A gap is harmless: everything orders
+/// by position and nothing counts on positions being 1..n, so a later
+/// `variant.move` may renumber, or not. `variant.create` stays one past the
+/// highest position left. A copy's variant SpektraLab deleted keeps its
+/// `copy_source` row, so `capture_one.update` counts it `deleted_in_spektralab`
+/// and does not bring it back, as for an album.
+Json Library::variant_delete(const Json& params) {
+    const std::string uuid = need_string(params, "variant");
+    int64_t vid, iid;
+    {
+        auto s = db_.prepare("SELECT id, image_id, origin FROM variant WHERE uuid = ?");
+        s.bind(1, uuid);
+        if (!s.step()) throw ApiError("not_found", "no variant " + uuid);
+        if (s.text(2) != "local") throw ApiError("read_only", "Capture One's variants are read-only");
+        vid = s.i64(0);
+        iid = s.i64(1);
+    }
+    Transaction t(db_);
+    {
+        auto s = db_.prepare("SELECT count(*) FROM variant WHERE image_id = ? AND id != ? AND origin_state = 'present'");
+        s.bind(1, iid).bind(2, vid);
+        s.step();
+        if (s.i64(0) == 0) throw ApiError("last_variant", "the image's last variant; trash the image instead");
+    }
+    for (const char* sql : {"DELETE FROM edit WHERE variant_id = ?", "DELETE FROM variant_keyword WHERE variant_id = ?",
+                            "DELETE FROM variant WHERE id = ?"}) {
+        auto d = db_.prepare(sql);
+        d.bind(1, vid);
+        d.run();
+    }
+    std::string image;
+    {
+        auto s = db_.prepare("SELECT uuid FROM image WHERE id = ?");
+        s.bind(1, iid);
+        s.step();
+        image = s.text(0);
+    }
+    t.commit();
+    return {{"variant", uuid}, {"image", image}, {"deleted", true}, {"files_moved", false}};
 }
 
 int64_t Library::ensure_location(const std::string& dir_in) {
@@ -2416,15 +2484,30 @@ Json Library::facets(const Json& params) {
         s.step();
         out["total"] = s.i64(0);
     }
+    // Rating and colour tag are counted per image under each value one of its
+    // present variants has (0.4.0), as the filter matches them: an image with
+    // a 0-star and a 4-star variant counts once under 0 and once under 4, so
+    // these counts may add up to more than `total`. Under the other key's
+    // filter only the variants that match it count: with purple ticked, the
+    // rating facet counts purple variants' stars, which is what ticking a
+    // star then finds. No present variant: the primary's absent values.
+    auto per_variant = [&](const std::vector<const char*>& own) {
+        Json rest = filter;
+        for (auto k : own) rest.erase(k);
+        std::string m = variant_match(rest, "fv");
+        return "LEFT JOIN variant fv ON fv.image_id = i.id AND fv.origin_state = 'present'" + (m.empty() ? "" : " AND " + m);
+    };
     {
         Json a = Json::array();
-        auto s = run({"min_rating", "max_rating", "ratings"}, std::string(kRating) + ", count(*)", "", "1 ORDER BY 1 DESC");
+        const std::vector<const char*> own = {"min_rating", "max_rating", "ratings"};
+        auto s = run(own, "COALESCE(fv.rating, fv.origin_rating, 0), count(DISTINCT i.id)", per_variant(own), "1 ORDER BY 1 DESC");
         while (s.step()) a.push_back({{"value", s.i64(0)}, {"count", s.i64(1)}});
         out["rating"] = a;
     }
     {
         Json a = Json::array();
-        auto s = run({"color_tags"}, std::string("COALESCE(") + kColor + ", 0), count(*)", "", "1 ORDER BY 1");
+        const std::vector<const char*> own = {"color_tags"};
+        auto s = run(own, "COALESCE(fv.color_tag, fv.origin_color_tag, 0), count(DISTINCT i.id)", per_variant(own), "1 ORDER BY 1");
         while (s.step()) a.push_back({{"value", s.i64(0)}, {"count", s.i64(1)}});
         out["color_tag"] = a;
     }

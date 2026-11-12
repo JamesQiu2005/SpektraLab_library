@@ -670,6 +670,203 @@ static void recent_import_times() {
     });
 }
 
+// --- variants (0.4.0) ----------------------------------------------------------------------------
+
+/// "uuid@position" per variant, in the order given: what a variant list says.
+static std::string variant_line(const Json& variants) {
+    std::string s;
+    for (auto& v : variants) s += (s.empty() ? "" : " ") + v["uuid"].get<std::string>() + "@" + std::to_string(v["position"].get<int>());
+    return s;
+}
+
+static void variants() {
+    run("variant.delete: a middle variant, then the primary; the rest keep their order, never a file (0.4.0)", [] {
+        fs::path root = tmpdir("variant-delete");
+        touch(root / "Shoot/a.NEF", "1");
+        touch(root / "Shoot/b.NEF", "2");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "Mine").string()}})["library"];
+        std::string album = c("collection.create", {{"library", L}, {"kind", "album"}, {"name", "Roll"}})["collection"];
+        Json add = c("images.add", {{"library", L}, {"recent_import", false}, {"collection", album},
+                                    {"items", {(root / "Shoot/a.NEF").string(), (root / "Shoot/b.NEF").string()}}});
+        std::string a = add["results"][0]["image"], v1 = add["results"][0]["variant"];
+        c("edit.put", {{"library", L}, {"variant", v1}, {"base_revision", 0}, {"edit", {{"k", 1}}}});
+        std::string v2 = c("variant.create", {{"library", L}, {"image", a}, {"from_variant", v1}})["variant"];
+        std::string v3 = c("variant.create", {{"library", L}, {"image", a}})["variant"];
+        c("meta.set", {{"library", L}, {"variants", {v2}}, {"rating", 4}});
+        CHECK_EQ(variant_line(c("image.get", {{"library", L}, {"image", a}})["variants"]), v1 + "@1 " + v2 + "@2 " + v3 + "@3");
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"min_rating", 4}}}})["total"].get<int>(), 1);  // by v2
+
+        // A middle one: its edit goes, the others keep their positions and order.
+        Json d = c("variant.delete", {{"library", L}, {"variant", v2}});
+        CHECK_EQ(d["deleted"].get<bool>(), true);
+        CHECK_EQ(d["image"].get<std::string>(), a);
+        CHECK_EQ(d["files_moved"].get<bool>(), false);
+        CHECK_EQ(variant_line(c("image.get", {{"library", L}, {"image", a}})["variants"]), v1 + "@1 " + v3 + "@3");
+        CHECK_EQ(c.err("edit.get", {{"library", L}, {"variant", v2}}), std::string("not_found"));
+        CHECK_EQ(c("edit.get", {{"library", L}, {"variant", v1}})["revision"].get<int>(), 1);
+        CHECK(fs::exists(root / "Shoot/a.NEF"));
+        // The album place is the image's, not the variant's: it stays.
+        CHECK_EQ(find_by(c("collections.list", {{"library", L}})["collections"], "uuid", album)["image_count"].get<int>(), 2);
+        CHECK_EQ(c("image.get", {{"library", L}, {"image", a}})["albums"].size(), size_t(1));
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"min_rating", 4}}}})["total"].get<int>(), 0);  // v2's rating went with it
+
+        // The primary: the next one by position becomes it, for the list, lookup and meta.set {images}.
+        c("edit.put", {{"library", L}, {"variant", v3}, {"base_revision", 0}, {"edit", {{"k", 3}}}});
+        c("meta.set", {{"library", L}, {"variants", {v3}}, {"rating", 2}});
+        c("variant.delete", {{"library", L}, {"variant", v1}});
+        Json im = c("images.list", {{"library", L}, {"images", {a}}})["images"][0];
+        CHECK_EQ(variant_line(im["variants"]), v3 + "@3");
+        CHECK_EQ(im["rating"].get<int>(), 2);
+        Json lk = c("images.lookup", {{"library", L}, {"paths", {(root / "Shoot/a.NEF").string()}}})["results"][0];
+        CHECK_EQ(lk["match"]["variant"].get<std::string>(), v3);
+        c("meta.set", {{"library", L}, {"images", {a}}, {"color_tag", 5}});
+        CHECK_EQ(c("image.get", {{"library", L}, {"image", a}})["variants"][0]["color_tag"].get<int>(), 5);
+
+        // The last present variant is refused; the image is Move to Trash's business.
+        CHECK_EQ(c.err("variant.delete", {{"library", L}, {"variant", v3}}), std::string("last_variant"));
+        CHECK_EQ(c("edit.get", {{"library", L}, {"variant", v3}})["edit"]["k"].get<int>(), 3);
+        CHECK_EQ(c.err("variant.delete", {{"library", L}, {"variant", "NO-SUCH"}}), std::string("not_found"));
+        CHECK_EQ(c.err("variant.delete", {{"library", L}}), std::string("invalid_params"));
+
+        // Create after delete: one past the highest position left (a gap stays a gap).
+        Json v4 = c("variant.create", {{"library", L}, {"image", a}});
+        CHECK_EQ(v4["position"].get<int>(), 4);
+        c("variant.delete", {{"library", L}, {"variant", v4["variant"]}});
+        CHECK_EQ(c("variant.create", {{"library", L}, {"image", a}})["position"].get<int>(), 4);
+        CHECK_EQ(c("images.list", {{"library", L}})["total"].get<int>(), 2);
+
+        // Underneath: no edit or keyword row outlives its variant; the file rows and the album places stay.
+        c("library.close", {{"library", L}});
+        Db db((root / "Mine.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
+        auto n = [&](const std::string& sql) { auto s = db.prepare(sql); s.step(); return s.i64(0); };
+        CHECK_EQ(n("SELECT count(*) FROM edit WHERE variant_id NOT IN (SELECT id FROM variant)"), int64_t(0));
+        CHECK_EQ(n("SELECT count(*) FROM edit"), int64_t(1));  // v3's
+        CHECK_EQ(n("SELECT count(*) FROM variant_keyword WHERE variant_id NOT IN (SELECT id FROM variant)"), int64_t(0));
+        CHECK_EQ(n("SELECT count(*) FROM image"), int64_t(2));
+        CHECK_EQ(n("SELECT count(*) FROM collection_image"), int64_t(2));
+        CHECK_EQ(n("SELECT count(*) FROM variant"), int64_t(3));  // a: v3 and the new one; b: its first
+    });
+
+    run("variant.delete in a Capture One mirror: Capture One's variants are read-only, SpektraLab's go (0.4.0)", [] {
+        fs::path root = tmpdir("variant-delete-mirror");
+        FakeCatalog fc(root);
+        auto before = census(fc.package);
+        Ctx c;
+        std::string L = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "M").string()}})["library"];
+        CHECK_EQ(c.err("variant.delete", {{"library", L}, {"variant", "VAR-A2"}}), std::string("read_only"));
+        CHECK_EQ(c.err("variant.delete", {{"library", L}, {"variant", "VAR-A1"}}), std::string("read_only"));
+        Json mine = c("variant.create", {{"library", L}, {"image", "IMG-A"}, {"from_variant", "VAR-A1"}});
+        c("edit.put", {{"library", L}, {"variant", mine["variant"]}, {"base_revision", 0}, {"edit", {{"k", 1}}}});
+        CHECK_EQ(c("image.get", {{"library", L}, {"image", "IMG-A"}})["variants"].size(), size_t(3));
+        CHECK_EQ(c("variant.delete", {{"library", L}, {"variant", mine["variant"]}})["deleted"].get<bool>(), true);
+        CHECK_EQ(variant_line(c("image.get", {{"library", L}, {"image", "IMG-A"}})["variants"]), std::string("VAR-A1@1 VAR-A2@2"));
+        Json s = c("library.sync", {{"library", L}, {"force", true}});
+        CHECK_EQ(s["variants"]["updated"].get<int>(), 0);
+        CHECK_EQ(c("image.get", {{"library", L}, {"image", "IMG-A"}})["variants"].size(), size_t(2));
+        CHECK(census(fc.package) == before);
+    });
+
+    run("variant.delete in a copy: its keywords go, and an update does not bring it back (0.4.0)", [] {
+        fs::path root = tmpdir("variant-delete-copy");
+        FakeCatalog fc(root);
+        Ctx c;
+        std::string L = c("capture_one.copy", {{"source", fc.package.string()}, {"path", (root / "Copy").string()}})["library"];
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"keywords", {"Shanghai"}}}}})["total"].get<int>(), 1);
+        // A copy's rows are SpektraLab's: VAR-A1, A's primary with the keywords, can go.
+        c("variant.delete", {{"library", L}, {"variant", "VAR-A1"}});
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"keywords", {"Shanghai"}}}}})["total"].get<int>(), 0);
+        Json a = c("images.list", {{"library", L}, {"images", {"IMG-A"}}})["images"][0];
+        CHECK_EQ(variant_line(a["variants"]), std::string("VAR-A2@2"));
+        CHECK_EQ(a["rating"].get<int>(), 4);  // A2's, now the primary
+        CHECK_EQ(c.err("variant.delete", {{"library", L}, {"variant", "VAR-A2"}}), std::string("last_variant"));
+        // Capture One changes it; SpektraLab deleted it, so it stays deleted.
+        fc.edit("UPDATE ZVARIANTMETADATA SET ZBASIC_RATING = 2 WHERE ZLAYER = 101");
+        Json u = c("capture_one.update", {{"library", L}, {"force", true}});
+        CHECK_EQ(u["variants"]["deleted_in_spektralab"].get<int>(), 1);
+        CHECK_EQ(u["variants"]["added"].get<int>(), 0);
+        CHECK_EQ(variant_line(c("image.get", {{"library", L}, {"image", "IMG-A"}})["variants"]), std::string("VAR-A2@2"));
+        // E's only variant gone from Capture One, E itself kept: an image with no present variant is
+        // judged as 0 stars and no tag, as before 0.4.0.
+        fc.edit("DELETE FROM ZVARIANTMETADATA WHERE ZLAYER = 106; DELETE FROM ZVARIANTLAYER WHERE Z_PK = 106; DELETE FROM ZVARIANT WHERE Z_PK = 6");
+        CHECK_EQ(c("capture_one.update", {{"library", L}})["variants"]["gone"].get<int>(), 1);
+        CHECK(c("images.list", {{"library", L}, {"images", {"IMG-E"}}})["images"][0]["variants"].is_null());
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"max_rating", 0}}}})["total"].get<int>(), 1);  // E; A is now 4
+        CHECK_EQ(c("images.list", {{"library", L}, {"filter", {{"ratings", {0}}, {"color_tags", {0}}}}})["total"].get<int>(), 1);
+        Json f = c("images.facets", {{"library", L}});
+        int zero = -1;
+        for (auto& r : f["rating"]) if (r["value"].get<int>() == 0) zero = r["count"].get<int>();
+        CHECK_EQ(zero, 1);
+        c("library.close", {{"library", L}});
+        Db db((root / "Copy.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
+        auto s = db.prepare("SELECT count(*) FROM variant_keyword WHERE variant_id NOT IN (SELECT id FROM variant)");
+        s.step();
+        CHECK_EQ(s.i64(0), int64_t(0));
+        auto k = db.prepare("SELECT count(*) FROM variant_keyword");
+        k.step();
+        CHECK_EQ(k.i64(0), int64_t(1));  // B1's "night"; A1's three went with it
+    });
+
+    run("rating and colour filters match an image by any present variant; counts stay per image (0.4.0)", [] {
+        fs::path root = tmpdir("variant-filters");
+        FakeCatalog fc(root);
+        Ctx c;
+        std::string L = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "M").string()}})["library"];
+        // Visible: A (A1 0 stars, A2 4 stars), B 3 and green (2), D 1, E 0. A2 gets purple (6).
+        c("meta.set", {{"library", L}, {"variants", {"VAR-A2"}}, {"color_tag", 6}});
+        auto total = [&](const Json& filter) { return c("images.list", {{"library", L}, {"filter", filter}})["total"].get<int>(); };
+        CHECK_EQ(total({{"min_rating", 4}}), 1);
+        CHECK_EQ(total({{"ratings", {4}}}), 1);
+        CHECK_EQ(total({{"ratings", {0}}}), 2);      // A by A1, E
+        CHECK_EQ(total({{"max_rating", 0}}), 2);
+        CHECK_EQ(total({{"color_tags", {6}}}), 1);
+        CHECK_EQ(total({{"color_tags", {0}}}), 3);   // A by A1, D, E
+        // Every key is matched by the same variant: A2 is 4 stars and purple, A1 neither.
+        CHECK_EQ(total({{"min_rating", 4}, {"color_tags", {6}}}), 1);
+        CHECK_EQ(total({{"min_rating", 4}, {"color_tags", {0}}}), 0);
+        CHECK_EQ(total({{"min_rating", 1}, {"max_rating", 3}}), 2);  // B, D: not A, whose variants are 0 and 4
+        // One row per image; its rating, colour and the sort stay the primary's.
+        Json hit = c("images.list", {{"library", L}, {"filter", {{"min_rating", 4}}}})["images"];
+        CHECK_EQ(hit.size(), size_t(1));
+        CHECK_EQ(hit[0]["rating"].get<int>(), 0);
+        CHECK(hit[0]["color_tag"].is_null());
+        CHECK_EQ(hit[0]["variants"].size(), size_t(2));
+        Json by_rating = c("images.list", {{"library", L}, {"sort", "rating"}})["images"];
+        CHECK_EQ(by_rating[0]["uuid"].get<std::string>(), std::string("IMG-B"));  // 3, not A's 4
+        // A smart album is the same filter.
+        std::string smart = c("collection.create", {{"library", L}, {"kind", "smart_album"}, {"name", "4+"},
+                                                    {"criteria", {{"min_rating", 4}}}})["collection"];
+        CHECK_EQ(find_by(c("collections.list", {{"library", L}})["collections"], "uuid", smart)["image_count"].get<int>(), 1);
+
+        // Facets: per image, an image counted under each value one of its variants has.
+        Json f = c("images.facets", {{"library", L}});
+        CHECK_EQ(f["total"].get<int>(), 4);
+        std::map<int64_t, int64_t> rating, color;
+        for (auto& r : f["rating"]) rating[r["value"].get<int64_t>()] = r["count"].get<int64_t>();
+        for (auto& r : f["color_tag"]) color[r["value"].get<int64_t>()] = r["count"].get<int64_t>();
+        CHECK_EQ(rating[4], int64_t(1));
+        CHECK_EQ(rating[0], int64_t(2));
+        CHECK_EQ(rating[3], int64_t(1));
+        CHECK_EQ(color[6], int64_t(1));
+        CHECK_EQ(color[0], int64_t(3));
+        CHECK_EQ(color[2], int64_t(1));
+        // Under a colour, the rating facet counts the variants of that colour: ticking 4 then gives that many.
+        Json g = c("images.facets", {{"library", L}, {"filter", {{"color_tags", {6}}}}});
+        CHECK_EQ(g["total"].get<int>(), 1);
+        std::map<int64_t, int64_t> grating;
+        for (auto& r : g["rating"]) grating[r["value"].get<int64_t>()] = r["count"].get<int64_t>();
+        CHECK_EQ(grating.size(), size_t(1));
+        CHECK_EQ(grating[4], int64_t(1));
+        // A deleted variant no longer matches: SpektraLab's own on B, 5 stars, then gone.
+        std::string extra = c("variant.create", {{"library", L}, {"image", "IMG-B"}})["variant"];
+        c("meta.set", {{"library", L}, {"variants", {extra}}, {"rating", 5}});
+        CHECK_EQ(total({{"ratings", {5}}}), 1);
+        CHECK_EQ(c("images.facets", {{"library", L}})["total"].get<int>(), 4);
+        c("variant.delete", {{"library", L}, {"variant", extra}});
+        CHECK_EQ(total({{"ratings", {5}}}), 0);
+    });
+}
+
 // --- part 1 ------------------------------------------------------------------------------------
 
 static void synthetic() {
@@ -1411,6 +1608,7 @@ static void synthetic() {
 
     copies();
     recent_import_times();
+    variants();
 
     run("the method table and the version", [] {
         Ctx c;
@@ -1588,9 +1786,9 @@ static void real_catalog(const std::string& package) {
         auto n = [&](const std::string& sql) { auto s = o.prepare(sql); s.step(); return s.i64(0); };
         int64_t visible = n("SELECT count(*) FROM ZIMAGE WHERE ZISTRASHED = 0");
         CHECK_EQ(f["total"].get<int64_t>(), visible);
-        // The first variant's rating, as images.list shows it.
-        auto rs = o.prepare("SELECT COALESCE(m.ZBASIC_RATING, 0), count(*) FROM ZIMAGE i"
-                            " JOIN ZVARIANT v ON v.Z_PK = (SELECT Z_PK FROM ZVARIANT WHERE ZIMAGE = i.Z_PK ORDER BY ZINDEX, Z_PK LIMIT 1)"
+        // Per image, under every rating one of its variants has, as the filter matches (0.4.0).
+        auto rs = o.prepare("SELECT COALESCE(m.ZBASIC_RATING, 0), count(DISTINCT i.Z_PK) FROM ZIMAGE i"
+                            " JOIN ZVARIANT v ON v.ZIMAGE = i.Z_PK"
                             " LEFT JOIN ZVARIANTLAYER l ON l.Z_PK = v.ZCOMBINEDSETTINGS LEFT JOIN ZVARIANTMETADATA m ON m.ZLAYER = l.Z_PK"
                             " WHERE i.ZISTRASHED = 0 GROUP BY 1");
         int64_t bad = 0;

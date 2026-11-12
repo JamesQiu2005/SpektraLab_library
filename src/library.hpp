@@ -111,6 +111,8 @@ public:
     /// Forget images whose file is gone; never a file (0.3.1).
     Json remove_images(const Json& params);
     Json variant_create(const Json& params);
+    /// Delete one variant, never its file or its image's last present one (0.4.0).
+    Json variant_delete(const Json& params);
     Json add_images(const Json& params);
     Json collection_create(const Json& params);
     Json collection_update(const Json& params);
