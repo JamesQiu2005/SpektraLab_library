@@ -1111,12 +1111,13 @@ const char* kRating = "COALESCE(pv.rating, pv.origin_rating, 0)";
 const char* kColor = "NULLIF(COALESCE(pv.color_tag, pv.origin_color_tag, 0), 0)";
 const char* kTrashed = "COALESCE(i.trashed, i.origin_trashed)";
 
-/// The filter's rating and colour-tag keys as one condition on the variant
-/// `v` (0.4.0), "" if it has none. They are a variant's, so a variant matches
-/// when it matches all of them: 4 stars and purple is one variant that is
-/// both, not one 4-star variant and another purple one. Integers only, so
-/// they are written into the SQL rather than bound.
-std::string variant_match(const Json& f, const std::string& v) {
+/// The filter's variant keys (rating, colour tag, keywords) as one condition
+/// on the variant `v` (0.4.0), "" if it has none. They are a variant's, so a
+/// variant matches when it matches all of them: 4 stars, purple and
+/// "portrait" is one variant that is all three, not one 4-star variant and
+/// another purple one. Rating and colour are integers, written into the SQL;
+/// the keywords are bound, appended to `binds` in the order of their `?`.
+std::string variant_match(const Json& f, const std::string& v, std::vector<Val>& binds) {
     const std::string rating = "COALESCE(" + v + ".rating, " + v + ".origin_rating, 0)";
     const std::string color = "COALESCE(" + v + ".color_tag, " + v + ".origin_color_tag, 0)";
     std::string m;
@@ -1131,18 +1132,27 @@ std::string variant_match(const Json& f, const std::string& v) {
     if (f.contains("max_rating")) add(rating + " <= " + std::to_string(f["max_rating"].get<int64_t>()));
     if (listed("ratings")) add(rating + " IN " + in("ratings"));
     if (listed("color_tags")) add(color + " IN " + in("color_tags"));
+    if (listed("keywords")) {
+        std::string q;
+        for (auto& k : f["keywords"]) {
+            q += q.empty() ? "?" : ",?";
+            binds.push_back(Val(k.get<std::string>()));
+        }
+        add("EXISTS (SELECT 1 FROM variant_keyword kw WHERE kw.variant_id = " + v + ".id AND kw.keyword IN (" + q + "))");
+    }
     return m;
 }
 
 void apply_filter(Where& w, const Json& f) {
     if (!f.is_object()) return;
-    // Rating and colour tag match an image when any of its present variants
-    // matches (0.4.0; the primary alone before), so a variant is found by its
-    // own stars. Still one row per image. An image with no present variant
-    // is judged as before, by the primary's absent values (0 stars, no tag).
-    if (std::string m = variant_match(f, "av"); !m.empty())
+    // Rating, colour tag and keywords match an image when any of its present
+    // variants matches (0.4.0; the primary alone before), so a variant is
+    // found by its own stars and words. Still one row per image. An image with
+    // no present variant is judged as before, by the primary's absent values
+    // (0 stars, no tag, no keyword).
+    if (std::string m = variant_match(f, "av", w.binds); !m.empty())
         w.add("EXISTS (SELECT 1 FROM variant av WHERE av.image_id = i.id AND av.origin_state = 'present' AND " + m +
-              ") OR (pv.id IS NULL AND " + variant_match(f, "pv") + ")");
+              ") OR (pv.id IS NULL AND " + variant_match(f, "pv", w.binds) + ")");
     if (f.contains("kinds") && f["kinds"].is_array() && !f["kinds"].empty()) {
         std::string in;
         for (auto& k : f["kinds"]) {
@@ -1187,14 +1197,6 @@ void apply_filter(Where& w, const Json& f) {
     };
     any_of("camera_models", "i.camera_model");
     any_of("lenses", "i.lens");
-    if (f.contains("keywords") && f["keywords"].is_array() && !f["keywords"].empty()) {
-        std::string in;
-        for (auto& k : f["keywords"]) {
-            in += in.empty() ? "?" : ",?";
-            w.binds.push_back(Val(k.get<std::string>()));
-        }
-        w.add("EXISTS (SELECT 1 FROM variant_keyword vk WHERE vk.variant_id = pv.id AND vk.keyword IN (" + in + "))");
-    }
     if (f.contains("described") && f["described"].is_boolean())
         w.add(std::string("i.described_at IS ") + (f["described"].get<bool>() ? "NOT NULL" : "NULL"));
     if (f.contains("has_edit") && f["has_edit"].is_boolean())
@@ -2445,7 +2447,9 @@ Json Library::session_trash_commit(const Json& params) {
         s.bind(1, *trash).bind(2, fp.filename().string());
         if (!s.step()) { refused.push_back(p); continue; }
         int64_t id = s.i64(0);
+        // As images.remove does: a variant's edit and keywords go before it (foreign keys are on).
         for (const char* sql : {"DELETE FROM edit WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
+                                "DELETE FROM variant_keyword WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
                                 "DELETE FROM variant WHERE image_id = ?", "DELETE FROM collection_image WHERE image_id = ?",
                                 "DELETE FROM fs_intent WHERE image_id = ?", "DELETE FROM image WHERE id = ?"}) {
             auto d = db_.prepare(sql);
@@ -2465,7 +2469,13 @@ Json Library::facets(const Json& params) {
     const Json filter = p.contains("filter") && p["filter"].is_object() ? p["filter"] : Json::object();
     // A facet's counts ignore the facet's own filter keys: ticking 3 stars
     // still shows how many 4 and 5 there are.
-    auto run = [&](const std::vector<const char*>& own, const std::string& select, const std::string& join,
+    struct Join {
+        std::string sql;
+        std::vector<Val> binds;  ///< before the WHERE's, as the SQL reads
+        Join(const char* s = "") : sql(s) {}
+        Join(std::string s, std::vector<Val> b) : sql(std::move(s)), binds(std::move(b)) {}
+    };
+    auto run = [&](const std::vector<const char*>& own, const std::string& select, const Join& join,
                    const std::string& group) {
         Json q = p;
         Json f = filter;
@@ -2473,9 +2483,11 @@ Json Library::facets(const Json& params) {
         q["filter"] = f;
         Where w;
         scope(q, w);
-        auto s = db_.prepare("SELECT " + select + " FROM image i " + kPrimary + " " + join + " WHERE " + w.sql +
+        auto s = db_.prepare("SELECT " + select + " FROM image i " + kPrimary + " " + join.sql + " WHERE " + w.sql +
                              (group.empty() ? std::string() : " GROUP BY " + group));
-        for (size_t k = 0; k < w.binds.size(); ++k) bind_val(s, int(k) + 1, w.binds[k]);
+        int n = 1;
+        for (auto& b : join.binds) bind_val(s, n++, b);
+        for (auto& b : w.binds) bind_val(s, n++, b);
         return s;
     };
     Json out;
@@ -2484,30 +2496,34 @@ Json Library::facets(const Json& params) {
         s.step();
         out["total"] = s.i64(0);
     }
-    // Rating and colour tag are counted per image under each value one of its
-    // present variants has (0.4.0), as the filter matches them: an image with
-    // a 0-star and a 4-star variant counts once under 0 and once under 4, so
-    // these counts may add up to more than `total`. Under the other key's
-    // filter only the variants that match it count: with purple ticked, the
-    // rating facet counts purple variants' stars, which is what ticking a
-    // star then finds. No present variant: the primary's absent values.
-    auto per_variant = [&](const std::vector<const char*>& own) {
+    // Rating, colour tag and keyword are counted per image under each value
+    // one of its present variants has (0.4.0), as the filter matches them: an
+    // image with a 0-star and a 4-star variant counts once under 0 and once
+    // under 4, so these counts may add up to more than `total`. Under the
+    // other variant keys' filter only the variants that match it count: with
+    // purple ticked, the rating facet counts purple variants' stars, which is
+    // what ticking a star then finds. No present variant: the primary's absent
+    // values (0 stars, no tag, no keyword).
+    auto per_variant = [&](const std::vector<const char*>& own, const char* how) {
         Json rest = filter;
         for (auto k : own) rest.erase(k);
-        std::string m = variant_match(rest, "fv");
-        return "LEFT JOIN variant fv ON fv.image_id = i.id AND fv.origin_state = 'present'" + (m.empty() ? "" : " AND " + m);
+        std::vector<Val> binds;
+        std::string m = variant_match(rest, "fv", binds);
+        return Join(std::string(how) + " JOIN variant fv ON fv.image_id = i.id AND fv.origin_state = 'present'" +
+                        (m.empty() ? "" : " AND " + m),
+                    std::move(binds));
     };
     {
         Json a = Json::array();
         const std::vector<const char*> own = {"min_rating", "max_rating", "ratings"};
-        auto s = run(own, "COALESCE(fv.rating, fv.origin_rating, 0), count(DISTINCT i.id)", per_variant(own), "1 ORDER BY 1 DESC");
+        auto s = run(own, "COALESCE(fv.rating, fv.origin_rating, 0), count(DISTINCT i.id)", per_variant(own, "LEFT"), "1 ORDER BY 1 DESC");
         while (s.step()) a.push_back({{"value", s.i64(0)}, {"count", s.i64(1)}});
         out["rating"] = a;
     }
     {
         Json a = Json::array();
         const std::vector<const char*> own = {"color_tags"};
-        auto s = run(own, "COALESCE(fv.color_tag, fv.origin_color_tag, 0), count(DISTINCT i.id)", per_variant(own), "1 ORDER BY 1");
+        auto s = run(own, "COALESCE(fv.color_tag, fv.origin_color_tag, 0), count(DISTINCT i.id)", per_variant(own, "LEFT"), "1 ORDER BY 1");
         while (s.step()) a.push_back({{"value", s.i64(0)}, {"count", s.i64(1)}});
         out["color_tag"] = a;
     }
@@ -2550,8 +2566,10 @@ Json Library::facets(const Json& params) {
     }
     {
         Json a = Json::array();
-        auto s = run({"keywords"}, "vk.keyword, count(DISTINCT i.id)", "JOIN variant_keyword vk ON vk.variant_id = pv.id",
-                     "1 ORDER BY 2 DESC, 1");
+        const std::vector<const char*> own = {"keywords"};
+        Join j = per_variant(own, "");
+        j.sql += " JOIN variant_keyword vk ON vk.variant_id = fv.id";
+        auto s = run(own, "vk.keyword, count(DISTINCT i.id)", j, "1 ORDER BY 2 DESC, 1");
         while (s.step()) a.push_back({{"value", s.text(0)}, {"count", s.i64(1)}});
         out["keyword"] = a;
     }

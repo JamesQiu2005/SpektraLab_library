@@ -865,6 +865,106 @@ static void variants() {
         c("variant.delete", {{"library", L}, {"variant", extra}});
         CHECK_EQ(total({{"ratings", {5}}}), 0);
     });
+
+    run("keywords match an image by any present variant, together with its rating and colour (0.4.0)", [] {
+        fs::path root = tmpdir("variant-keywords");
+        touch(root / "Shoot/a.NEF", "1");
+        touch(root / "Shoot/b.NEF", "2");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "Mine").string()}})["library"];
+        Json add = c("images.add", {{"library", L}, {"recent_import", false},
+                                    {"items", {(root / "Shoot/a.NEF").string(), (root / "Shoot/b.NEF").string()}}});
+        std::string a = add["results"][0]["image"], v1 = add["results"][0]["variant"], w1 = add["results"][1]["variant"];
+        std::string v2 = c("variant.create", {{"library", L}, {"image", a}})["variant"];
+        // a: v1 0 stars "street", v2 4 stars purple "portrait". b: w1 4 stars "street".
+        c("meta.set", {{"library", L}, {"variants", {v2, w1}}, {"rating", 4}});
+        c("meta.set", {{"library", L}, {"variants", {v2}}, {"color_tag", 6}});
+        c("library.close", {{"library", L}});
+        {
+            // No method writes a SpektraLab variant's keywords yet; a copy's are rows like these.
+            Db d((root / "Mine.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
+            std::vector<std::pair<std::string, std::string>> rows = {{v1, "street"}, {v2, "portrait"}, {w1, "street"}};
+            for (auto& [v, k] : rows)
+                d.exec("INSERT INTO variant_keyword(variant_id, keyword) SELECT id, '" + k + "' FROM variant WHERE uuid = '" + v + "'");
+        }
+        L = c("library.open", {{"path", (root / "Mine.spkcatalog").string()}})["library"];
+        auto total = [&](const Json& filter) { return c("images.list", {{"library", L}, {"filter", filter}})["total"].get<int>(); };
+        CHECK_EQ(total({{"keywords", {"portrait"}}}), 1);  // v2, not the primary
+        CHECK_EQ(total({{"keywords", {"street"}}}), 2);    // a by v1, b: one row each
+        // One variant matches every variant key: a's street is v1, which has no stars.
+        CHECK_EQ(total({{"keywords", {"portrait"}}, {"min_rating", 4}}), 1);
+        CHECK_EQ(total({{"keywords", {"street"}}, {"min_rating", 4}}), 1);  // b only
+        CHECK_EQ(total({{"keywords", {"portrait"}}, {"color_tags", {6}}}), 1);
+        CHECK_EQ(total({{"keywords", {"street"}}, {"color_tags", {6}}}), 0);
+        CHECK_EQ(total({{"keywords", {"street", "portrait"}}}), 2);  // any of, as before
+
+        auto counts = [](const Json& facet) {
+            std::map<std::string, int64_t> m;
+            for (auto& x : facet) m[x["value"].is_string() ? x["value"].get<std::string>() : x["value"].dump()] = x["count"].get<int64_t>();
+            return m;
+        };
+        Json f = c("images.facets", {{"library", L}});
+        CHECK_EQ(f["total"].get<int>(), 2);
+        auto kw = counts(f["keyword"]);
+        CHECK_EQ(kw["street"], int64_t(2));
+        CHECK_EQ(kw["portrait"], int64_t(1));
+        // Under a rating, the keyword facet counts that rating's variants: ticking street then finds 1.
+        auto kw4 = counts(c("images.facets", {{"library", L}, {"filter", {{"min_rating", 4}}}})["keyword"]);
+        CHECK_EQ(kw4["street"], int64_t(1));
+        CHECK_EQ(kw4["portrait"], int64_t(1));
+        // Under a keyword, the rating and colour facets count that keyword's variants.
+        Json fp = c("images.facets", {{"library", L}, {"filter", {{"keywords", {"portrait"}}}}});
+        CHECK_EQ(fp["total"].get<int>(), 1);
+        auto rp = counts(fp["rating"]);
+        CHECK_EQ(rp.size(), size_t(1));
+        CHECK_EQ(rp["4"], int64_t(1));
+        auto cp = counts(fp["color_tag"]);
+        CHECK_EQ(cp.size(), size_t(1));
+        CHECK_EQ(cp["6"], int64_t(1));
+        // Keywords bound in the join and in the WHERE, a text bound after them: the binds stay in order.
+        Json fb = c("images.facets", {{"library", L}, {"filter", {{"keywords", {"street", "portrait"}}, {"color_tags", {0}}, {"text", "a."}}}});
+        CHECK_EQ(fb["total"].get<int>(), 1);
+        auto rb = counts(fb["rating"]);
+        CHECK_EQ(rb.size(), size_t(1));
+        CHECK_EQ(rb["0"], int64_t(1));  // a's v1
+        CHECK_EQ(counts(fb["keyword"])["street"], int64_t(1));
+        CHECK(counts(fb["keyword"]).count("portrait") == 0);  // v2 is purple
+        CHECK_EQ(total({{"keywords", {"street"}}, {"text", "b."}}), 1);
+        // Deleted, v2's keyword no longer finds a.
+        c("variant.delete", {{"library", L}, {"variant", v2}});
+        CHECK_EQ(total({{"keywords", {"portrait"}}}), 0);
+        CHECK(counts(c("images.facets", {{"library", L}})["keyword"]).count("portrait") == 0);
+    });
+
+    run("session.trash.commit forgets a variant's keywords with it (0.4.0)", [] {
+        fs::path root = tmpdir("variant-trash-keywords");
+        touch(root / "card/A.NEF", "a");
+        fs::path folder = root / "S";
+        Ctx c;
+        std::string L = c("library.create", {{"path", folder.string()}, {"kind", "session"}})["library"];
+        Json add = c("images.add", {{"library", L}, {"mode", "copy"}, {"items", {(root / "card/A.NEF").string()}}});
+        std::string a = add["results"][0]["image"], v1 = add["results"][0]["variant"];
+        std::string v2 = c("variant.create", {{"library", L}, {"image", a}, {"from_variant", v1}})["variant"];
+        c("edit.put", {{"library", L}, {"variant", v2}, {"base_revision", 0}, {"edit", {{"k", 2}}}});
+        c("library.close", {{"library", L}});
+        {
+            Db d((folder / "S.spksession").string(), Db::Mode::ReadWrite);
+            d.exec("INSERT INTO variant_keyword(variant_id, keyword) SELECT id, 'kept' FROM variant");
+        }
+        L = c("library.open", {{"path", folder.string()}})["library"];
+        c("session.move", {{"library", L}, {"images", {a}}, {"to", "trash"}});
+        std::string path = c("session.trash.plan", {{"library", L}})["files"][0]["path"];
+        fs::remove(path);
+        Json r = c("session.trash.commit", {{"library", L}, {"removed_paths", {path}}});
+        CHECK_EQ(r["dropped"].get<int>(), 1);
+        CHECK_EQ(c("images.list", {{"library", L}, {"include_trashed", true}})["total"].get<int>(), 0);
+        c("library.close", {{"library", L}});
+        Db d((folder / "S.spksession").string(), Db::Mode::ReadWrite);
+        auto n = [&](const std::string& sql) { auto s = d.prepare(sql); s.step(); return s.i64(0); };
+        CHECK_EQ(n("SELECT count(*) FROM variant"), int64_t(0));
+        CHECK_EQ(n("SELECT count(*) FROM variant_keyword"), int64_t(0));
+        CHECK_EQ(n("SELECT count(*) FROM edit"), int64_t(0));
+    });
 }
 
 // --- part 1 ------------------------------------------------------------------------------------

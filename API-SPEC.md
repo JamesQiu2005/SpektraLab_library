@@ -26,9 +26,9 @@ file is gone and never touches a file, and the kind `pair` for a `.spektrapair` 
 description file, listed as a row like any picture). A 0.3.0 helper opens the
 same libraries; it calls such a row `other`.
 
-**0.4.0** (schema 3 unchanged, abi still 1: additions only): `variant.delete`, and the rating and
-colour-tag filter keys match an image when **any** of its present variants matches, not only the
-primary (see "Variants" below). A 0.3.x helper opens the same libraries.
+**0.4.0** (schema 3 unchanged, abi still 1: additions only): `variant.delete`, and the rating,
+colour-tag and keyword filter keys match an image when **any** of its present variants matches, not
+only the primary (see "Variants" below). A 0.3.x helper opens the same libraries.
 
 
 One surface, two transports:
@@ -75,7 +75,7 @@ times are UTC (`…Z`).
 | `library.sync` | L | `force`?, `source`? (the catalog's new place) | per table `{added, updated, unchanged, removed}`, `collections.parents_repaired`, `album_members`, `warnings`, `ms`; or `{skipped: true}` | the mirror |
 | `collections.list` | L | `include_removed`? | `collections[]`: `uuid`, `parent`, `kind`, `name`, `title` (the name, or a folder's own name where Capture One stores none), `position`, `origin`, `editable` (SpektraLab's albums, groups, projects, smart albums only), `created_at` (UTC; a Capture One Recent Imports album's is its import time), `image_count` (null when not computable), `folder`, `criteria`, `supported` | |
 | `images.list` | L | `collection`?, `recursive`? (folders), `filter`?, `images`? (uuids), `sort` (`captured` `imported` `name` `rating` `added`), `descending`?, `offset`?, `limit`?, `include_trashed`?, `include_removed`?, `check_files`?, `full`? | `total`, `offset`, `images[]`: `uuid`, `path`, `file_name`, `kind`, `rating`, `color_tag`, `trashed`, `captured_local`, `origin`, `variants[] {uuid, position, rating, color_tag, edit_revision, origin}`, `exists`?, and with `full` the EXIF (`camera {make, model, lens}`, `exposure {…}`), size, `imported_at`, `added_at` and `described` | |
-| `images.facets` | L | as `images.list`: `collection`?, `recursive`?, `filter`?, `include_trashed`? | `total`, `rating[] {value, count}`, `color_tag[]`, `kind[]`, `captured {years[], months[], days[], undated}`, `camera[] {value (model), make, count}`, `lens[]`, `keyword[]`, `edited {yes, no}`, `undescribed`. Each facet is counted with every filter key but its own. Counts are images; `rating` and `color_tag` count an image under each value one of its present variants has, so they may add up to more than `total` (0.4.0) | |
+| `images.facets` | L | as `images.list`: `collection`?, `recursive`?, `filter`?, `include_trashed`? | `total`, `rating[] {value, count}`, `color_tag[]`, `kind[]`, `captured {years[], months[], days[], undated}`, `camera[] {value (model), make, count}`, `lens[]`, `keyword[]`, `edited {yes, no}`, `undescribed`. Each facet is counted with every filter key but its own. Counts are images; `rating`, `color_tag` and `keyword` count an image under each value one of its present variants has, so they may add up to more than `total` (0.4.0) | |
 | `images.describe` | L | `items[] {image, metadata}` (the `images.add` metadata keys) | `updated`, `results[] {image, error?}`. Fills what is given; `read_only` per item for Capture One's | SpektraLab's rows |
 | `image.get` | L | `image` | one image (full, with `exists`), `variants[]` with `local`, `capture_one {rating, color_tag, metadata, geometry, adjusted}` (a mirror's Capture One columns; in a copy, Capture One's values at the copy or last update), `edit_revision`, `albums[]` | |
 | `images.lookup` | L | `paths[]` | `results[] {path, found, match {image, variant, origin_state}}` | |
@@ -118,10 +118,14 @@ rating, colour tag, keywords and edit. `images.list` returns one row per image w
 
 - **The primary** is the image's first present variant by `position`. It gives the row's `rating` and
   `color_tag`, the `rating` sort, `images.lookup`'s `variant` and `meta.set {images}`'s target.
-- **Filters**: `min_rating`, `max_rating`, `ratings[]` and `color_tags[]` match an image when one of its
-  present variants matches all of them (4 stars and purple is one variant that is both). An image with no
-  present variant is judged as 0 stars and no tag, as before. `keywords[]` still tests the primary's
-  keywords and `has_edit` any variant's edit, as in 0.3.x. A smart album's criteria are the same filter.
+- **Filters**: `min_rating`, `max_rating`, `ratings[]`, `color_tags[]` and `keywords[]` (any of the words)
+  are a variant's keys: an image matches when one of its present variants matches all of them together
+  (4 stars, purple and "portrait" is one variant that is all three). An image with no present variant is
+  judged as 0 stars, no tag and no keyword, as before. `has_edit` tests any variant's edit, as in 0.3.x.
+  A smart album's criteria are the same filter.
+- **Facets**: `rating`, `color_tag` and `keyword` count an image once under each value one of its present
+  variants has; under the other variant keys' filter, only the variants matching it count (with purple
+  ticked, the rating facet counts purple variants' stars).
 - **Positions** are not renumbered when a variant is deleted: the others keep their numbers and order, the
   next one becomes the primary (Capture One's behaviour), and a gap can appear (`1, 3`). Show a variant's
   ordinal in `variants[]` ("2 / 3"), not its `position`, and key it by `uuid`. `variant.create` takes one past
