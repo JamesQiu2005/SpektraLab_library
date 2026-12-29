@@ -2955,6 +2955,7 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
         int64_t id;
         std::string state, name;
         std::optional<int64_t> size;
+        bool trashed;
         bool seen = false;
     };
     std::vector<Known> known;
@@ -2964,11 +2965,11 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
         std::string in;
         for (auto id : locs) in += (in.empty() ? "" : ",") + std::to_string(id);
         if (!in.empty()) {
-            auto s = db_.prepare("SELECT id, origin_state, file_size, file_name, location_id FROM image"
+            auto s = db_.prepare("SELECT id, origin_state, file_size, file_name, location_id, COALESCE(trashed,origin_trashed) FROM image"
                                  " WHERE origin = 'local' AND location_id IN (" + in + ")");
             while (s.step()) {
                 by_path[nfc(join_path(resolve_location(s.i64(4)), s.text(3)))] = known.size();
-                known.push_back({s.i64(0), s.text(1), s.text(3), s.opt_i64(2)});
+                known.push_back({s.i64(0), s.text(1), s.text(3), s.opt_i64(2), s.i64(5) != 0});
             }
         }
     }
@@ -2980,6 +2981,21 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
         Transaction t(db_);
         auto restore = db_.prepare("UPDATE image SET origin_state = 'present' WHERE id = ?");
         auto resize = db_.prepare("UPDATE image SET file_size = ? WHERE id = ?");
+        const bool track = meta("schema_version") == "4";
+        ScanIdentity scan_identity;
+        std::set<std::string> excluded;
+        if (track) {
+            auto q = db_.prepare("SELECT identity FROM scan_exclusion");
+            while (q.step()) excluded.insert(q.text(0));
+        }
+        auto matches = [&](const Known& k, const std::string& identity) {
+            if (!track) return !k.trashed;
+            auto q = db_.prepare("SELECT identity FROM image_identity WHERE image_id=?");
+            q.bind(1, k.id);
+            if (!q.step() || identity.empty()) return !k.trashed;
+            return q.text(0) == identity;
+        };
+        auto rm = db_.prepare("UPDATE image SET origin_state = 'removed' WHERE id = ?");
         std::vector<std::string> fresh;
         for (auto& f : files) {
             auto it = by_path.find(nfc(f));
@@ -2987,6 +3003,28 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
             Known& k = known[it->second];
             k.seen = true;
             bool touched = false;
+            // Check exclusions before reviving a path, including an old path
+            // occupied by a forgotten original between consecutive scans.
+            if (!excluded.empty() || (track && k.state != "present")) {
+                const auto identity = scan_identity(f);
+                if (excluded.count(identity)) {
+                    if (k.state == "present" && !k.trashed) { rm.bind(1, k.id); rm.run(); ++removed; }
+                    continue;
+                }
+                if (k.state != "present" && k.trashed && !matches(k, identity)) continue;
+                // Bind the new file when the path becomes live again. Trash
+                // keeps the identity captured before any replacement.
+                if (track && !k.trashed && k.state != "present") {
+                    auto clear = db_.prepare("DELETE FROM image_identity WHERE image_id=?");
+                    clear.bind(1, k.id);
+                    clear.run();
+                    if (!identity.empty()) {
+                        auto save = db_.prepare("INSERT INTO image_identity VALUES (?, ?)");
+                        save.bind(1, k.id).bind(2, identity);
+                        save.run();
+                    }
+                }
+            }
             if (k.state != "present") { restore.bind(1, k.id); restore.run(); ++restored; touched = true; }
             int64_t size = int64_t(fs::file_size(f, ec));
             if (!ec && k.size && *k.size != size) { resize.bind(1, size).bind(2, k.id); resize.run(); ++updated; touched = true; }
@@ -3008,21 +3046,17 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
         // albums and edit stay with the photograph.
         auto mv = db_.prepare("UPDATE image SET previous_location_id = location_id, location_id = ?, file_name = ?,"
                               " origin_state = 'present' WHERE id = ?");
-        const bool track = meta("schema_version") == "4";
-        ScanIdentity scan_identity;
         for (auto& f : fresh) {
             // An excluded file must not absorb a vanished namesake via move detection.
-            if (track && !vanished.empty()) {
-                auto skip = db_.prepare("SELECT 1 FROM scan_exclusion WHERE identity=?");
-                skip.bind(1, scan_identity(f));
-                if (skip.step()) continue;
-            }
+            const auto identity = track && !vanished.empty() ? scan_identity(f) : std::string();
+            if (excluded.count(identity)) continue;
             fs::path fp(f);
             int64_t size = int64_t(fs::file_size(fp, ec));
             if (ec) { ec.clear(); to_add.push_back(f); continue; }
             auto v = vanished.find({nfc(fp.filename().string()), size});
             if (v == vanished.end() || v->second.size() != 1) { to_add.push_back(f); continue; }
             Known& k = known[v->second[0]];
+            if (!matches(k, identity)) { to_add.push_back(f); continue; }
             int64_t loc = ensure_location(fp.parent_path().string());
             ensure_folder(loc);
             mv.bind(1, loc).bind(2, fp.filename().string()).bind(3, k.id);
@@ -3034,9 +3068,9 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
             vanished.erase(v);
             ++moved;
         }
-        auto rm = db_.prepare("UPDATE image SET origin_state = 'removed' WHERE id = ?");
+        // A missing file can still be cleared from Trash by its stored identity.
         for (auto& [key, ids] : vanished)
-            for (size_t i : ids) { rm.bind(1, known[i].id); rm.run(); ++removed; }
+            for (size_t i : ids) if (!known[i].trashed) { rm.bind(1, known[i].id); rm.run(); ++removed; }
         t.commit();
     }
 

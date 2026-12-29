@@ -1348,6 +1348,60 @@ static void synthetic() {
         CHECK_EQ(c("folders.sync", {{"library", L}})["added"].get<int>(), 0);
     });
 
+    run("scan identity: a forgotten original cannot return through restoration of an unrelated missing row", [] {
+        fs::path root = tmpdir("scan-identity");
+        auto old = root / "Card/old.NEF", file = root / "Card/shot.NEF";
+        touch(old, "away");
+        touch(file, "keep");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "W").string()}})["library"];
+        c("folders.add", {{"library", L}, {"path", old.parent_path().string()}});
+        auto sync = [&] { return c("folders.sync", {{"library", L}}); };
+        auto list = [&] { return c("images.list", {{"library", L}})["images"]; };
+        auto forget = [&](std::string id) {
+            c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", true}});
+            CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["removed"].get<int>(), 1);
+        };
+        fs::rename(old, root / "away.NEF");
+        CHECK_EQ(sync()["removed"].get<int>(), 1);
+        forget(find_by(list(), "file_name", "shot.NEF")["uuid"].get<std::string>());
+        fs::rename(file, old);
+        CHECK_EQ(sync()["restored"].get<int>(), 0);
+        CHECK_EQ(list().size(), size_t(0));
+        CHECK_EQ(read_file(old), "keep");
+        fs::rename(old, root / "forgotten.NEF");
+        touch(old, "next");
+        CHECK_EQ(sync()["restored"].get<int>(), 1);
+        forget(find_by(list(), "file_name", "old.NEF")["uuid"].get<std::string>());
+        CHECK_EQ(sync()["added"].get<int>(), 0);
+        CHECK_EQ(list().size(), size_t(0));
+        CHECK_EQ(read_file(old), "next");
+        CHECK_EQ(read_file(root / "forgotten.NEF"), "keep");
+    });
+
+    run("scan identity: a same-size namesake is not a move of a vanished trashed photo", [] {
+        fs::path root = tmpdir("scan-namesake");
+        auto a = root / "Card/A/shot.NEF", b = root / "Card/B/shot.NEF";
+        touch(a, "keep");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "W").string()}})["library"];
+        c("folders.add", {{"library", L}, {"path", (root / "Card").string()}});
+        std::string id = c("images.list", {{"library", L}})["images"][0]["uuid"];
+        c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", true}});
+        fs::rename(a, root / "forgotten.NEF");
+        touch(b, "next");
+        Json sync = c("folders.sync", {{"library", L}});
+        CHECK_EQ(sync["moved"].get<int>(), 0);
+        CHECK_EQ(sync["added"].get<int>(), 1);
+        CHECK_EQ(c("images.list", {{"library", L}})["total"].get<int>(), 1);
+        CHECK_EQ(c("images.list", {{"library", L}, {"include_trashed", true}})["total"].get<int>(), 2);
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["removed"].get<int>(), 1);
+        fs::rename(root / "forgotten.NEF", a);
+        CHECK_EQ(c("folders.sync", {{"library", L}})["added"].get<int>(), 0);
+        CHECK_EQ(read_file(a), "keep");
+        CHECK_EQ(read_file(b), "next");
+    });
+
     run("record removal: references, batch lifetime, reimport and file identity", [] {
         fs::path root = tmpdir("forget");
         fs::path file = root / "Card/a.NEF";
