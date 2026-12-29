@@ -1271,6 +1271,44 @@ static void synthetic() {
         CHECK_EQ(c("library.info", {{"library", L2}})["counts"]["images"].get<int>(), 4);
     });
 
+    run("library adjustment: variant rejection, atomic undo, capture clock and linked refusal", [] {
+        fs::path root = tmpdir("adjustments");
+        fs::path file = root / "Card/a.NEF";
+        touch(file, "unchanged");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "Own").string()}})["library"];
+        Json item = {{"path", file.string()}, {"metadata", {{"captured_local", "2026-06-09T23:59:55"}}}};
+        Json added = c("images.add", {{"library", L}, {"items", {item}}})["results"][0];
+        std::string id = added["image"], a = added["variant"];
+        std::string b = c("variant.create", {{"library", L}, {"image", id}})["variant"];
+        auto change = [](std::string key, int from, int to) { return Json{{"id", key}, {"from", from}, {"to", to}}; };
+        auto patch = [&](std::string key, Json changes) { return Json{{"library", L}, {"kind", key}, {"changes", changes}}; };
+        c("meta.set", {{"library", L}, {"variants", {a}}, {"rating", 5}});
+        CHECK_EQ(c("library.adjust", patch("reject", {change(b, 0, 1)}))["updated"].get<int>(), 1);
+        auto filtered = [&](Json filter) { return c("images.list", {{"library", L}, {"filter", filter}})["total"].get<int>(); };
+        CHECK_EQ(filtered({{"rejected", true}}), 1);
+        CHECK_EQ(filtered({{"rejected", true}, {"ratings", {5}}}), 0);
+        CHECK_EQ(c("images.facets", {{"library", L}})["rejected"].get<int>(), 1);
+        CHECK_EQ(c.err("library.adjust", patch("reject", {change(a, 0, 1), change(b, 0, 1)})), "conflict");
+        CHECK_EQ(filtered({{"rejected", true}, {"ratings", {5}}}), 0);
+        CHECK_EQ(c("library.adjust", patch("clock", {change(id, 0, 10)}))["updated"].get<int>(), 1);
+        c("library.close", {{"library", L}});
+        L = c("library.open", {{"path", (root / "Own.spkcatalog").string()}})["library"];
+        Json photo = c("image.get", {{"library", L}, {"image", id}});
+        CHECK_EQ(photo["captured_local"].get<std::string>(), "2026-06-10T00:00:05");
+        CHECK_EQ(photo["clock_offset"].get<int>(), 10);
+        CHECK(!photo["variants"][0]["rejected"].get<bool>() && photo["variants"][1]["rejected"].get<bool>());
+        CHECK_EQ(c("library.adjust", patch("clock", {change(id, 10, 0)}))["updated"].get<int>(), 1);
+        CHECK_EQ(c("image.get", {{"library", L}, {"image", id}})["captured_local"].get<std::string>(), "2026-06-09T23:59:55");
+        CHECK_EQ(c("library.adjust", patch("reject", {change(b, 1, 0)}))["updated"].get<int>(), 1);
+        CHECK_EQ(filtered({{"rejected", true}}), 0);
+        CHECK_EQ(read_file(file), "unchanged");
+        FakeCatalog fc(root);
+        L = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "Mirror").string()}})["library"];
+        CHECK_EQ(c.err("library.adjust", patch("reject", {change("VAR-A1", 0, 1)})), "read_only");
+        CHECK_EQ(c.err("library.adjust", patch("clock", {change("IMG-A", 0, 10)})), "read_only");
+    });
+
     run("record removal: opening schema 3 leaves it usable, upgrade rolls back on failure", [] {
         fs::path root = tmpdir("forget-upgrade");
         fs::path cat = root / "Old.spkcatalog";

@@ -1189,6 +1189,7 @@ std::string variant_match(const Json& f, const std::string& v, std::vector<Val>&
         return "(" + s + ")";
     };
     auto listed = [&](const char* key) { return f.contains(key) && f[key].is_array() && !f[key].empty(); };
+    if (f.value("rejected", false)) add(v + ".rejected = 1");
     if (f.contains("min_rating")) add(rating + " >= " + std::to_string(f["min_rating"].get<int64_t>()));
     if (f.contains("max_rating")) add(rating + " <= " + std::to_string(f["max_rating"].get<int64_t>()));
     if (listed("ratings")) add(rating + " IN " + in("ratings"));
@@ -1452,7 +1453,11 @@ void Library::scope(const Json& params, Where& w) {
     }
     if (trashed_view) w.add(std::string(kTrashed) + " = 1");
     else if (!include_trashed) w.add(std::string(kTrashed) + " = 0");
-    if (p.contains("filter")) apply_filter(w, p["filter"]);
+    if (p.contains("filter")) {
+        if (p["filter"].value("rejected", false) && meta("schema_version") != "4")
+            throw ApiError("unsupported", "rejection filtering needs schema 4");
+        apply_filter(w, p["filter"]);
+    }
 }
 
 Json Library::images(const Json& params) {
@@ -1488,11 +1493,12 @@ Json Library::images(const Json& params) {
         total = s.i64(0);
     }
 
+    const bool adjustments = meta("schema_version") == "4";
     std::string sql = std::string(
         "SELECT i.id, i.uuid, i.location_id, i.file_name, i.display_name, i.kind, i.inside_library, i.width, i.height,"
         " i.file_size, i.captured_local, i.imported_at, i.camera_make, i.camera_model, i.lens, i.iso, i.aperture,"
         " i.shutter, i.focal_length, i.exposure_comp, ") + kTrashed + ", i.origin, i.origin_state, " + kRating + ", " +
-        kColor + ", i.gps_lat, i.gps_lon, i.gps_alt, i.described_at, i.added_at FROM image i " + kPrimary + " WHERE " + w.sql + " ORDER BY " + order +
+        kColor + ", i.gps_lat, i.gps_lon, i.gps_alt, i.described_at, i.added_at, " + (adjustments ? "i.clock_offset" : "0") + " FROM image i " + kPrimary + " WHERE " + w.sql + " ORDER BY " + order +
         " LIMIT ? OFFSET ?";
     auto s = db_.prepare(sql);
     size_t k = 0;
@@ -1529,6 +1535,7 @@ Json Library::images(const Json& params) {
             j["gps"] = {{"lat", opt(s.opt_text(25))}, {"lon", opt(s.opt_text(26))}, {"alt", opt(s.opt_text(27))}};
             j["described"] = !s.is_null(28);
             j["added_at"] = iso(s.f64(29), true);
+            j["clock_offset"] = s.i64(30);
         }
         j["origin"] = s.text(21);
         if (s.text(22) != "present") j["origin_state"] = s.text(22);
@@ -1546,12 +1553,14 @@ Json Library::images(const Json& params) {
         for (auto id : ids) in += (in.empty() ? "" : ",") + std::to_string(id);
         auto vs = db_.prepare("SELECT v.image_id, v.uuid, v.position, COALESCE(v.rating, v.origin_rating, 0),"
                               " NULLIF(COALESCE(v.color_tag, v.origin_color_tag, 0), 0), e.revision, v.origin,"
-                              " v.origin_state FROM variant v LEFT JOIN edit e ON e.variant_id = v.id WHERE v.image_id IN (" +
+                              " v.origin_state, " + std::string(adjustments ? "v.rejected" : "0") +
+                              " FROM variant v LEFT JOIN edit e ON e.variant_id = v.id WHERE v.image_id IN (" +
                               in + ") ORDER BY v.image_id, v.position");
         while (vs.step()) {
             if (!include_removed && vs.text(7) != "present") continue;
             Json vj{{"uuid", vs.text(1)}, {"position", vs.i64(2)}, {"rating", vs.i64(3)}, {"color_tag", opt(vs.opt_i64(4))},
                     {"edit_revision", opt(vs.opt_i64(5))}, {"origin", vs.text(6)}};
+            vj["rejected"] = vs.i64(8) != 0;
             list[index_of[vs.i64(0)]]["variants"].push_back(std::move(vj));
         }
     }
@@ -1568,8 +1577,8 @@ Json Library::image(const Json& params) {
     // Per-variant detail: what Capture One says, what SpektraLab overrides.
     auto vs = db_.prepare("SELECT v.uuid, v.position, v.origin_rating, v.origin_color_tag, v.rating, v.color_tag,"
                           " v.origin_meta, v.origin_geometry, v.origin_modified, e.revision, e.modified_at, v.origin,"
-                          " v.origin_state FROM variant v LEFT JOIN edit e ON e.variant_id = v.id WHERE v.image_id = ?"
-                          " ORDER BY v.position");
+                          " v.origin_state, " + std::string(meta("schema_version") == "4" ? "v.rejected" : "0") +
+                          " FROM variant v LEFT JOIN edit e ON e.variant_id = v.id WHERE v.image_id = ? ORDER BY v.position");
     vs.bind(1, id);
     Json variants = Json::array();
     // A copied variant: what Capture One said at the copy or the last update.
@@ -1583,6 +1592,7 @@ Json Library::image(const Json& params) {
         vj["color_tag"] = ct && *ct != 0 ? Json(*ct) : Json(nullptr);
         vj["local"] = {{"rating", opt(vs.opt_i64(4))}, {"color_tag", opt(vs.opt_i64(5))}};
         vj["origin"] = vs.text(11);
+        vj["rejected"] = vs.i64(13) != 0;
         if (vs.text(11) == kOriginC1) {
             vj["capture_one"] = {{"rating", opt(vs.opt_i64(2))}, {"color_tag", opt(vs.opt_i64(3))},
                                  {"metadata", vs.is_null(6) ? Json::object() : Json::parse(vs.text(6))},
@@ -1750,6 +1760,42 @@ Json Library::set_meta(const Json& params) {
     }
     t.commit();
     return {{"updated", targets.size()}};
+}
+
+// One transaction per user action. A stale undo or a vanished variant rolls
+// back every preceding update. No operation here opens the photograph.
+Json Library::adjust(const Json& params) {
+    require_own_library();
+    if (meta("schema_version") != "4") throw ApiError("unsupported", "upgrade before adjusting this library");
+    const std::string kind = need_string(params, "kind");
+    const bool reject = kind == "reject";
+    if ((!reject && kind != "clock") || !params.contains("changes") ||
+        !params["changes"].is_array() || params["changes"].empty())
+        throw ApiError("invalid_params", "give kind reject or clock and changes");
+    Transaction transaction(db_);
+    auto update = db_.prepare(reject ?
+        "UPDATE variant SET rejected=? WHERE uuid=? AND rejected=? AND origin='local' AND origin_state='present'"
+        " AND EXISTS (SELECT 1 FROM image WHERE image.id=variant.image_id AND origin='local' AND origin_state='present' AND COALESCE(trashed,origin_trashed)=0)" :
+        "UPDATE image SET captured_local=captured_local+?4, clock_offset=?1 WHERE uuid=?2 AND clock_offset=?3 AND origin='local'"
+        " AND origin_state='present' AND captured_local IS NOT NULL AND COALESCE(trashed,origin_trashed)=0");
+    std::set<std::string> seen;
+    for (const auto& change : params["changes"]) {
+        std::string id = need_string(change, "id");
+        if (!seen.insert(id).second) throw ApiError("invalid_params", "duplicate adjustment target");
+        auto value = [&](const char* key) {
+            if (!change.contains(key) || !change[key].is_number_integer() ||
+                change[key] < (reject ? 0 : INT32_MIN) || change[key] > (reject ? 1 : INT32_MAX))
+                throw ApiError("invalid_params", "invalid adjustment value");
+            return change[key].get<int64_t>();
+        };
+        int64_t from = value("from"), to = value("to");
+        update.bind(1, to).bind(2, id).bind(3, from);
+        if (!reject) update.bind(4, to - from);
+        update.run();
+        if (db_.changes() != 1) throw ApiError("conflict", "the selection or metadata changed");
+    }
+    transaction.commit();
+    return {{"updated", seen.size()}, {"files_moved", false}};
 }
 
 Json Library::set_trashed(const Json& params) {
@@ -2649,6 +2695,12 @@ Json Library::facets(const Json& params) {
                         (m.empty() ? "" : " AND " + m),
                     std::move(binds));
     };
+    if (meta("schema_version") == "4") {
+        const std::vector<const char*> own = {"rejected"};
+        auto s = run(own, "count(DISTINCT CASE WHEN fv.rejected=1 THEN i.id END)", per_variant(own, "INNER"), "");
+        s.step();
+        out["rejected"] = s.i64(0);
+    }
     {
         Json a = Json::array();
         const std::vector<const char*> own = {"min_rating", "max_rating", "ratings"};

@@ -110,6 +110,7 @@ public:
     Json set_trashed(const Json& params);
     /// Forget images whose file is gone; never a file (0.3.1).
     Json upgrade();
+    Json adjust(const Json& params);
     Json remove_images(const Json& params, bool trash_only = false);
     Json variant_create(const Json& params);
     /// Delete one variant, never its file or its image's last present one (0.4.0).

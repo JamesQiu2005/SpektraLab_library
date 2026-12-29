@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Version** | 0.5.0: `abi` 1, library `schema` 4 (`sdk.version` reports them) |
+| **Version** | 0.5.1: `abi` 1, library `schema` 4 (`sdk.version` reports them) |
 | **Transports** | the C ABI in `include/spklib/spklib.h`, and `spklib-host` over stdio. One method table serves both |
 | **Licence** | MIT, like the rest of this repository |
 | **Used by** | SpektraLab 2.0, which bundles `spklib-host` as a helper; see its `API-SPEC-library-helper.md` for how the app runs its library on this API |
@@ -10,6 +10,10 @@
 A change to a method's params or result, or to an error code, bumps `abi`. A change to the library
 file format bumps `schema`. Opening schema 1 or 2 migrates to schema 3 as before. Schema 3 remains readable and writable
 on open. An older SDK refuses schema 4. The caller must obtain consent before `library.upgrade`.
+
+**0.5.1** returns `rejected` per variant in list and detail, and `clock_offset` on full images.
+The `rejected: true` filter matches on the same variant as rating and colour. The `rejected` facet counts
+distinct images with matching rejected variants. On schema 3, omit this filter until an explicit upgrade.
 
 **0.5.0** adds record-only removal to independent libraries. New libraries use schema 4. An explicit
 upgrade installs scan exclusions in one transaction. On schema 3, moving to Trash may create an
@@ -97,6 +101,7 @@ times are UTC (`…Z`).
 | `edit.delete` | L | `variant` | `deleted` | edit |
 | `meta.set` | L | `variants[]` or `images[]` (→ first variant); `rating` 0–5 / null, `color_tag` 0–7 / null | `updated` | overrides |
 | `images.trash` | L | `images[]`, `trashed` true / false / null | `updated`, `files_moved: false` | override |
+| `library.adjust` | L | `kind` (reject or clock), `changes[] {id, from, to}` | `updated`, `files_moved: false` | 0.5.1. Independent schema 4 only. For reject, variant UUID and 0/1. For clock, image UUID and signed 32-bit cumulative seconds, stored as clock_offset. Shifts the local capture time by to minus from. Repeated IDs are invalid. Stale values or unavailable targets abort the transaction with conflict. Swap from/to for undo. |
 | `library.upgrade` | L | — | `schema_version: 4` | Explicit, atomic, idempotent, independent libraries only |
 | `images.forget_trashed` | L | `images[]` | `removed`, `refused[] {image, code}`, `files_moved: false`. Codes are `not_found`, `read_only`, `not_trashed`, `identity_unavailable` | Schema 4. Deduplicates UUIDs and checks current effective Trash membership inside the transaction. Removes local records with variants, edits, keywords and memberships. Only emptied local Recent Imports batches are pruned. No filesystem access. |
 | `images.remove` | L | `images[]` | `removed`, `refused[] {image, code}` (`not_found`; `read_only` for Capture One's; `file_present` while the file is still there), `files_moved: false`. The rows go with their variants, edits, keywords and album places (0.3.1) | rows only, never files |

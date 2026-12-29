@@ -12,7 +12,7 @@
 #include "library.hpp"
 
 #ifndef SPKLIB_VERSION
-#define SPKLIB_VERSION "0.5.0"
+#define SPKLIB_VERSION "0.5.1"
 #endif
 
 namespace spklib {
