@@ -54,6 +54,8 @@ static std::string g_test;
     } while (0)
 
 static void run(const std::string& name, const std::function<void()>& f) {
+    if (const char* filter = std::getenv("SPKLIB_TEST_FILTER"))
+        if (name.find(filter) == std::string::npos) return;
     g_test = name;
     int before = g_failed;
     try {
@@ -338,7 +340,11 @@ static void copies() {
         std::string M = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "Mirror").string()}})["library"];
         c("meta.set", {{"library", M}, {"variants", {"VAR-A1"}}, {"rating", 2}});
         c("meta.set", {{"library", M}, {"variants", {"VAR-D1"}}, {"color_tag", 5}});
-        c("images.trash", {{"library", M}, {"images", {"IMG-C"}}, {"trashed", false}});
+        // Reproduce an override written by 0.4.0 before linked trash became read-only.
+        {
+            Db legacy((root / "Mirror.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
+            legacy.exec("UPDATE image SET trashed=0 WHERE uuid='IMG-C'");
+        }
         c("edit.put", {{"library", M}, {"variant", "VAR-B1"}, {"base_revision", 0}, {"edit", {{"k", 1}}}});
         Json r = c("capture_one.copy", {{"source", fc.package.string()}, {"path", (root / "Copy").string()}, {"mirror", M}});
         std::string L = r["library"];
@@ -1265,6 +1271,122 @@ static void synthetic() {
         CHECK_EQ(c("library.info", {{"library", L2}})["counts"]["images"].get<int>(), 4);
     });
 
+    run("record removal: opening schema 3 leaves it usable, upgrade rolls back on failure", [] {
+        fs::path root = tmpdir("forget-upgrade");
+        fs::path cat = root / "Old.spkcatalog";
+        Ctx c;
+        std::string L = c("library.create", {{"path", cat.string()}})["library"];
+        touch(root / "Card/a.NEF", "keep");
+        c("folders.add", {{"library", L}, {"path", (root / "Card").string()}});
+        std::string id = c("images.list", {{"library", L}})["images"][0]["uuid"];
+        c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", true}});
+        c("library.close", {{"library", L}});
+        {
+            Db d((cat / "Library.spkdb").string(), Db::Mode::ReadWrite);
+            d.exec("DROP TABLE image_identity; DROP TABLE scan_exclusion; ALTER TABLE image DROP COLUMN clock_offset;"
+                   " ALTER TABLE variant DROP COLUMN rejected; UPDATE meta SET value='3' WHERE key='schema_version';"
+                   " CREATE TRIGGER interrupt_upgrade BEFORE UPDATE ON meta BEGIN SELECT RAISE(ABORT,'fixture'); END");
+        }
+        L = c("library.open", {{"path", cat.string()}})["library"];
+        CHECK_EQ(c("library.info", {{"library", L}})["schema_version"].get<int>(), 3);
+        CHECK_EQ(c.err("images.forget_trashed", {{"library", L}, {"images", {id}}}), "unsupported");
+        CHECK(!c.err("library.upgrade", {{"library", L}}).empty());
+        {
+            Db d((cat / "Library.spkdb").string(), Db::Mode::ReadWrite);
+            CHECK(!d.has_table("scan_exclusion"));
+            d.exec("DROP TRIGGER interrupt_upgrade");
+        }
+        // A replacement occupying an old Trash record's path must not be
+        // marked excluded just because it is there during the upgrade.
+        fs::rename(root / "Card/a.NEF", root / "original.NEF");
+        touch(root / "Card/a.NEF", "next");
+        CHECK_EQ(c("library.upgrade", {{"library", L}})["schema_version"].get<int>(), 4);
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["refused"][0]["code"].get<std::string>(), "identity_unavailable");
+        CHECK_EQ(read_file(root / "Card/a.NEF"), "next");
+        CHECK_EQ(read_file(root / "original.NEF"), "keep");
+        c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", false}});
+        c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", true}});
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["removed"].get<int>(), 1);
+        CHECK_EQ(c("folders.sync", {{"library", L}})["added"].get<int>(), 0);
+    });
+
+    run("record removal: references, batch lifetime, reimport and file identity", [] {
+        fs::path root = tmpdir("forget");
+        fs::path file = root / "Card/a.NEF";
+        touch(file, "keep");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "W").string()}})["library"];
+        std::string batch = c("folders.add", {{"library", L}, {"path", file.parent_path().string()}})["sync"]["recent_import"];
+        auto batchRow = [&] { return find_by(c("collections.list", {{"library", L}})["collections"], "uuid", batch); };
+        auto row = [&] { return c("images.list", {{"library", L}})["images"].at(0)["uuid"].get<std::string>(); };
+        std::string id = row();
+        auto flag = [&](bool trash) { c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", trash}}); };
+        flag(true);
+        CHECK_EQ(batchRow()["image_count"].get<int>(), 0);
+        flag(false);
+        CHECK_EQ(batchRow()["image_count"].get<int>(), 1);
+        Json result = c("images.forget_trashed", {{"library", L}, {"images", {id}}});
+        CHECK_EQ(result["refused"][0]["code"].get<std::string>(), "not_trashed");
+        flag(true);
+        result = c("images.forget_trashed", {{"library", L}, {"images", {id, id, "wrong-library"}}});
+        CHECK_EQ(result["removed"].get<int>(), 1);
+        CHECK_EQ(result["refused"].size(), size_t(1));
+        CHECK_EQ(result["refused"][0]["code"].get<std::string>(), "not_found");
+        CHECK(!result["files_moved"].get<bool>());
+        CHECK(batchRow().is_null());
+        CHECK_EQ(read_file(file), "keep");
+        c("library.close", {{"library", L}});
+        L = c("library.open", {{"path", (root / "W.spkcatalog").string()}})["library"];
+        auto sync = [&] { return c("folders.sync", {{"library", L}})["added"].get<int>(); };
+        CHECK_EQ(sync(), 0);
+        CHECK_EQ(c("images.add", {{"library", L}, {"items", {file.string()}}})["added"].get<int>(), 1);
+        id = row();
+        flag(true);
+        fs::rename(file, root / "original.NEF");
+        touch(file, "next");
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["removed"].get<int>(), 1);
+        CHECK_EQ(sync(), 1);
+        CHECK_EQ(read_file(root / "original.NEF"), "keep");
+        CHECK_EQ(read_file(file), "next");
+    });
+
+    run("record removal: offline copy is independent of the mirror", [] {
+        fs::path root = tmpdir("forget-copy");
+        FakeCatalog fc(root);
+        auto before = census(fc.package);
+        Ctx c;
+        std::string M = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "Mirror").string()}})["library"];
+        std::string L = c("capture_one.copy", {{"source", fc.package.string()}, {"path", (root / "Copy").string()}})["library"];
+        CHECK_EQ(c.err("images.trash", {{"library", M}, {"images", {"IMG-A"}}, {"trashed", true}}), "read_only");
+        CHECK_EQ(c("images.forget_trashed", {{"library", M}, {"images", {"IMG-C"}}})["refused"][0]["code"].get<std::string>(), "read_only");
+        CHECK_EQ(c.err("collection.delete", {{"library", M}, {"collection", "COL-PICKS"}}), "read_only");
+        CHECK_EQ(c("collection.delete", {{"library", L}, {"collection", "COL-PICKS"}})["images_deleted"].get<int>(), 0);
+        CHECK(!find_by(c("collections.list", {{"library", M}})["collections"], "uuid", "COL-PICKS").is_null());
+        fs::rename(fc.package, root / "Offline");
+        c("images.trash", {{"library", L}, {"images", {"IMG-A"}}, {"trashed", true}});
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {"IMG-A"}}})["removed"].get<int>(), 1);
+        CHECK_EQ(c.err("image.get", {{"library", L}, {"image", "IMG-A"}}), "not_found");
+        CHECK(!c("image.get", {{"library", M}, {"image", "IMG-A"}}).is_null());
+        fs::rename(root / "Offline", fc.package);
+        CHECK(before == census(fc.package));
+    });
+
+    run("record removal: managed session copy survives both scans", [] {
+        fs::path root = tmpdir("forget-session");
+        touch(root / "a.NEF", "raw");
+        Ctx c;
+        std::string L = c("library.create", {{"path", (root / "S").string()}, {"kind", "session"}})["library"];
+        Json r = c("images.add", {{"library", L}, {"items", {(root / "a.NEF").string()}}, {"mode", "copy"}})["results"][0];
+        std::string id = r["image"];
+        c("images.trash", {{"library", L}, {"images", {id}}, {"trashed", true}});
+        CHECK_EQ(c("images.forget_trashed", {{"library", L}, {"images", {id}}})["removed"].get<int>(), 1);
+        c("session.scan", {{"library", L}});
+        c("folders.sync", {{"library", L}});
+        CHECK_EQ(c("images.list", {{"library", L}})["total"].get<int>(), 0);
+        CHECK_EQ(read_file(r["stored_at"].get<std::string>()), "raw");
+        CHECK_EQ(read_file(root / "a.NEF"), "raw");
+    });
+
     run("a half-frame pair's file is a row of kind pair, forgotten only once its file is gone (0.3.1)", [] {
         fs::path root = tmpdir("pairrow");
         touch(root / "Shoot/a.NEF", "1");
@@ -1669,7 +1791,7 @@ static void synthetic() {
         {
             // Back to what spklib 0.1.0 wrote: schema 1, no fixed rows.
             Db d((root / "Old.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
-            d.exec("DROP TABLE copy_member; DROP TABLE copy_source;"
+            d.exec("DROP TABLE image_identity; DROP TABLE scan_exclusion; ALTER TABLE image DROP COLUMN clock_offset; ALTER TABLE variant DROP COLUMN rejected; DROP TABLE copy_member; DROP TABLE copy_source;"
                    " DROP INDEX image_captured; DROP INDEX variant_keyword_keyword; DROP TABLE variant_keyword; DROP TABLE watched_folder;"
                    " ALTER TABLE collection DROP COLUMN origin_created_at; ALTER TABLE image DROP COLUMN described_at;"
                    " DELETE FROM collection WHERE kind IN ('root', 'all_images', 'recent_imports', 'trash', 'in_library');"
@@ -1693,7 +1815,7 @@ static void synthetic() {
         {
             // What spklib 0.2.x wrote: no copy tables.
             Db d((root / "Two.spkcatalog/Library.spkdb").string(), Db::Mode::ReadWrite);
-            d.exec("DROP TABLE copy_member; DROP TABLE copy_source; UPDATE meta SET value = '2' WHERE key = 'schema_version'");
+            d.exec("DROP TABLE image_identity; DROP TABLE scan_exclusion; ALTER TABLE image DROP COLUMN clock_offset; ALTER TABLE variant DROP COLUMN rejected; DROP TABLE copy_member; DROP TABLE copy_source; UPDATE meta SET value = '2' WHERE key = 'schema_version'");
         }
         std::string L2 = c("library.open", {{"path", (root / "Two.spkcatalog").string()}})["library"];
         Json info = c("library.info", {{"library", L2}});
@@ -1714,7 +1836,7 @@ static void synthetic() {
         Ctx c;
         Json v = c("sdk.version");
         CHECK_EQ(v["abi"].get<int>(), SPKLIB_ABI_VERSION);
-        CHECK_EQ(v["schema"].get<int>(), 3);
+        CHECK_EQ(v["schema"].get<int>(), 4);
         Json ms = c("sdk.methods")["methods"];
         CHECK(!find_by(ms, "method", "capture_one.copy").is_null());
         CHECK_EQ(find_by(ms, "method", "capture_one.update")["library"].get<bool>(), true);
@@ -2078,7 +2200,9 @@ int main() {
     g_tmp = fs::temp_directory_path() / ("spklib-tests-" + std::to_string(::getpid()));
     fs::create_directories(g_tmp);
     synthetic();
-    if (const char* real = std::getenv("SPKLIB_C1_CATALOG")) real_catalog(real);
+    if (std::getenv("SPKLIB_TEST_FILTER")) {
+        if (!g_passed && !g_failed) { std::fprintf(stderr, "no assertions matched filter\n"); ++g_failed; }
+    } else if (const char* real = std::getenv("SPKLIB_C1_CATALOG")) real_catalog(real);
     else std::printf("-- SPKLIB_C1_CATALOG not set: the real-catalog pass is skipped\n");
     fs::remove_all(g_tmp);
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);

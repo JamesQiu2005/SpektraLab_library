@@ -49,6 +49,8 @@ const std::map<std::string, Method>& table() {
         {"edit.delete", {true, true, "remove a variant's edit"}},
         {"meta.set", {true, true, "SpektraLab's rating and/or colour tag on variants (null clears)"}},
         {"images.trash", {true, true, "SpektraLab's trash flag on images (no file is moved)"}},
+        {"library.upgrade", {true, true, "enable record-only removal after explicit consent"}},
+        {"images.forget_trashed", {true, true, "forget local trashed records, never files"}},
         {"images.remove", {true, true, "forget SpektraLab's images whose file is gone (no file is touched)"}},
         {"variant.create", {true, true, "a new SpektraLab variant of an image, optionally copying an edit"}},
         {"variant.delete", {true, true, "delete one variant with its edit and keywords (never a file, never the last)"}},
@@ -242,6 +244,8 @@ Json Context::call(const std::string& method, const Json& params_in) {
     if (method == "edit.delete") return l.edit_delete(params);
     if (method == "meta.set") return l.set_meta(params);
     if (method == "images.trash") return l.set_trashed(params);
+    if (method == "library.upgrade") return l.upgrade();
+    if (method == "images.forget_trashed") return l.remove_images(params, true);
     if (method == "images.remove") return l.remove_images(params);
     if (method == "variant.create") return l.variant_create(params);
     if (method == "variant.delete") return l.variant_delete(params);

@@ -47,7 +47,7 @@ double now_unix();
 
 class Library {
 public:
-    static constexpr int kSchemaVersion = 3;
+    static constexpr int kSchemaVersion = 4;
 
     /// kind is "catalog" (`<path>` is a `.spkcatalog` package) or "session"
     /// (`<path>` is the session folder).
@@ -109,11 +109,12 @@ public:
     Json set_meta(const Json& params);
     Json set_trashed(const Json& params);
     /// Forget images whose file is gone; never a file (0.3.1).
-    Json remove_images(const Json& params);
+    Json upgrade();
+    Json remove_images(const Json& params, bool trash_only = false);
     Json variant_create(const Json& params);
     /// Delete one variant, never its file or its image's last present one (0.4.0).
     Json variant_delete(const Json& params);
-    Json add_images(const Json& params);
+    Json add_images(const Json& params, bool scan = false);
     Json collection_create(const Json& params);
     Json collection_update(const Json& params);
     Json collection_delete(const Json& params);

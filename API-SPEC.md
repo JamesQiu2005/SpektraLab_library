@@ -2,14 +2,25 @@
 
 | | |
 |---|---|
-| **Version** | 0.4.0: `abi` 1, library `schema` 3 (`sdk.version` reports them) |
+| **Version** | 0.5.0: `abi` 1, library `schema` 4 (`sdk.version` reports them) |
 | **Transports** | the C ABI in `include/spklib/spklib.h`, and `spklib-host` over stdio. One method table serves both |
 | **Licence** | MIT, like the rest of this repository |
 | **Used by** | SpektraLab 2.0, which bundles `spklib-host` as a helper; see its `API-SPEC-library-helper.md` for how the app runs its library on this API |
 
 A change to a method's params or result, or to an error code, bumps `abi`. A change to the library
-file format bumps `schema`. Libraries are migrated forward on open, and an older SDK refuses a newer
-library rather than misreading it.
+file format bumps `schema`. Opening schema 1 or 2 migrates to schema 3 as before. Schema 3 remains readable and writable
+on open. An older SDK refuses schema 4. The caller must obtain consent before `library.upgrade`.
+
+**0.5.0** adds record-only removal to independent libraries. New libraries use schema 4. An explicit
+upgrade installs scan exclusions in one transaction. On schema 3, moving to Trash may create an
+optional identity cache, readable by this SDK and safely ignored by older clients. The schema
+also reserves rejected (variant) and clock_offset (image). Local folder sync and both Session scanners
+skip forgotten file identities in this library, including across renames. Explicit `images.add` restores
+eligibility. Volume UUID, file number and birth time distinguish replacements at the same path. A legacy
+watched record without a snapshot or a file without reliable identity stays
+in Trash. After reconnecting, put it back and trash it again to capture an identity. Unwatched records
+can be forgotten offline. Linked catalogs, including legacy local rows, refuse `images.trash`,
+`collection.delete` and record removal. A copy is independent. `images.remove` keeps its file check.
 
 **0.2.0** (schema 2, abi still 1: every change is an addition an `abi` 1 client can ignore): watched
 folders (`folders.*`), `images.facets`, `images.describe`, more filter keys, `title` and `created_at`
@@ -86,6 +97,8 @@ times are UTC (`…Z`).
 | `edit.delete` | L | `variant` | `deleted` | edit |
 | `meta.set` | L | `variants[]` or `images[]` (→ first variant); `rating` 0–5 / null, `color_tag` 0–7 / null | `updated` | overrides |
 | `images.trash` | L | `images[]`, `trashed` true / false / null | `updated`, `files_moved: false` | override |
+| `library.upgrade` | L | — | `schema_version: 4` | Explicit, atomic, idempotent, independent libraries only |
+| `images.forget_trashed` | L | `images[]` | `removed`, `refused[] {image, code}`, `files_moved: false`. Codes are `not_found`, `read_only`, `not_trashed`, `identity_unavailable` | Schema 4. Deduplicates UUIDs and checks current effective Trash membership inside the transaction. Removes local records with variants, edits, keywords and memberships. Only emptied local Recent Imports batches are pruned. No filesystem access. |
 | `images.remove` | L | `images[]` | `removed`, `refused[] {image, code}` (`not_found`; `read_only` for Capture One's; `file_present` while the file is still there), `files_moved: false`. The rows go with their variants, edits, keywords and album places (0.3.1) | rows only, never files |
 | `variant.create` | L | `image`, `from_variant`? | `variant`, `position`, `edit_copied` | variant |
 | `variant.delete` | L | `variant` | `variant`, `image`, `deleted: true`, `files_moved: false`. The variant's row, edit and keywords go; the image, its file and its album places stay. `read_only` for one of Capture One's (in a mirror), `last_variant` for the image's last present variant, `not_found`, `invalid_params` (0.4.0) | variant, never a file |

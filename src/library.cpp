@@ -3,6 +3,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/file.h>
+#include <sys/attr.h>
+#include <sys/mount.h>
+#include <uuid/uuid.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -338,6 +341,48 @@ CREATE TABLE copy_member(
   PRIMARY KEY (album_key, image_key));
 )SQL";
 
+// Existing libraries stay at schema 3 until the user opts in. Older scanners
+// cannot honour exclusions, so they must refuse to open a library that has them.
+const char* kSchema4 = R"SQL(
+CREATE TABLE scan_exclusion(identity TEXT PRIMARY KEY);
+
+ALTER TABLE variant ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE image ADD COLUMN clock_offset INTEGER NOT NULL DEFAULT 0;
+)SQL";
+
+// A schema-3 user can put an image in Trash before choosing to upgrade.
+// This optional cache is inert for old clients. Only a confirmed schema-4
+// operation is allowed to turn its entries into durable exclusions.
+const char* kIdentityCache =
+    "CREATE TABLE IF NOT EXISTS image_identity(image_id INTEGER PRIMARY KEY REFERENCES image(id) ON DELETE CASCADE,"
+    " identity TEXT NOT NULL)";
+
+// Cache a volume UUID for one request only. st_dev can be reused after an
+// unmount, and different volumes can have identical inode and creation times.
+struct ScanIdentity {
+    std::map<dev_t, std::string> volumes;
+    std::string operator()(const std::string& path) {
+        struct stat st {};
+        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || !st.st_ino || !st.st_birthtimespec.tv_sec) return {};
+        auto it = volumes.find(st.st_dev);
+        if (it == volumes.end()) {
+            struct statfs mount {};
+            if (::statfs(path.c_str(), &mount) != 0) return {};
+            struct attrlist attrs {};
+            attrs.bitmapcount = ATTR_BIT_MAP_COUNT;
+            attrs.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+            struct { uint32_t size; uuid_t uuid; } value {};
+            if (::getattrlist(mount.f_mntonname, &attrs, &value, sizeof(value), 0) != 0 ||
+                value.size != sizeof(value) || uuid_is_null(value.uuid)) return {};
+            uuid_string_t uuid;
+            uuid_unparse_lower(value.uuid, uuid);
+            it = volumes.emplace(st.st_dev, uuid).first;
+        }
+        const auto birth = st.st_birthtimespec;
+        return it->second + "/" + std::to_string(st.st_ino) + "/" + std::to_string(birth.tv_sec) + "/" + std::to_string(birth.tv_nsec);
+    }
+};
+
 /// A UTC instant, "2025-11-05T04:39:00Z" or with an offset ("+08:00"); a
 /// time without a zone is read as UTC.
 std::optional<double> parse_utc(const std::string& s) {
@@ -578,6 +623,8 @@ std::unique_ptr<Library> Library::create(const std::string& path_in, const std::
         lib->db_.exec(kSchema);
         lib->db_.exec(kSchema2);
         lib->db_.exec(kSchema3);
+        lib->db_.exec(kSchema4);
+        lib->db_.exec(kIdentityCache);
         std::string name = options.is_object() && options.contains("name") && options["name"].is_string()
                                ? options["name"].get<std::string>()
                                : p.stem().string();
@@ -676,6 +723,20 @@ void Library::migrate() {
         set_meta_value("schema_version", "3");
         t.commit();
     }
+}
+
+Json Library::upgrade() {
+    require_own_library();
+    Transaction t(db_);
+    if (meta("schema_version") == "3") {
+        db_.exec(kSchema4);
+        // Never reconstruct a legacy identity from the path at upgrade time.
+        // It may already name a different photograph.
+        db_.exec(kIdentityCache);
+        set_meta_value("schema_version", "4");
+    }
+    t.commit();
+    return {{"schema_version", 4}};
 }
 
 void Library::ensure_system_collections() {
@@ -1692,14 +1753,30 @@ Json Library::set_meta(const Json& params) {
 }
 
 Json Library::set_trashed(const Json& params) {
+    require_own_library();
     auto uuids = string_list(params, "images");
     if (uuids.empty()) throw ApiError("invalid_params", "give 'images'");
     if (!params.contains("trashed") || !(params["trashed"].is_boolean() || params["trashed"].is_null()))
         throw ApiError("invalid_params", "'trashed' must be true, false or null (null follows Capture One)");
     Transaction t(db_);
+    bool snapshot = params["trashed"] == true;
+    if (snapshot) db_.exec(kIdentityCache);
+    ScanIdentity scan_identity;
     auto s = db_.prepare("UPDATE image SET trashed = ? WHERE id = ?");
     for (auto& u : uuids) {
         int64_t id = image_id(u);
+        if (snapshot) {
+            auto q = db_.prepare("SELECT location_id, file_name FROM image WHERE id=? AND COALESCE(trashed,origin_trashed)=0");
+            q.bind(1, id);
+            if (q.step()) {
+                auto key = scan_identity(join_path(resolve_location(q.i64(0)), q.text(1)));
+                if (!key.empty()) {
+                    auto save = db_.prepare("INSERT OR IGNORE INTO image_identity VALUES (?, ?)");
+                    save.bind(1, id).bind(2, key);
+                    save.run();
+                }
+            }
+        }
         if (params["trashed"].is_null()) s.bind(1, nullptr);
         else s.bind(1, int64_t(params["trashed"].get<bool>()));
         s.bind(2, id);
@@ -1714,22 +1791,59 @@ Json Library::set_trashed(const Json& params) {
 /// still there (`file_present`) or one of Capture One's (`read_only`): what the
 /// app removes this way is a file of its own it has just deleted (a half-frame
 /// pair's), never a photograph.
-Json Library::remove_images(const Json& params) {
+Json Library::remove_images(const Json& params, bool trash_only) {
     auto uuids = string_list(params, "images");
     if (uuids.empty()) throw ApiError("invalid_params", "give 'images'");
     int64_t removed = 0;
     Json refused = Json::array();
     Transaction t(db_);
+    const bool mirror = meta("origin_kind", "none") != "none";
+    if (trash_only && !mirror && meta("schema_version") != "4")
+        throw ApiError("unsupported", "upgrade this library before forgetting records");
+    std::set<std::string> seen;
+    std::set<int64_t> batches;
+    std::vector<std::pair<std::string, bool>> watched;
+    if (trash_only && !mirror) {
+        if (kind_ == "session") watched.emplace_back(path_, true);
+        auto q = db_.prepare("SELECT location_id, recursive FROM watched_folder");
+        while (q.step()) watched.emplace_back(resolve_location(q.i64(0)), q.i64(1) != 0);
+    }
     for (auto& u : uuids) {
-        auto s = db_.prepare("SELECT id, origin, location_id, file_name FROM image WHERE uuid = ?");
+        if (trash_only && !seen.insert(u).second) continue;
+        auto s = db_.prepare("SELECT id, origin, location_id, file_name, COALESCE(trashed, origin_trashed) FROM image WHERE uuid = ?");
         s.bind(1, u);
         if (!s.step()) { refused.push_back({{"image", u}, {"code", "not_found"}}); continue; }
         int64_t id = s.i64(0);
-        if (s.text(1) != "local") { refused.push_back({{"image", u}, {"code", "read_only"}}); continue; }
-        std::error_code ec;
-        if (fs::exists(join_path(resolve_location(s.i64(2)), s.text(3)), ec)) {
-            refused.push_back({{"image", u}, {"code", "file_present"}});
-            continue;
+        if (s.text(1) != "local" || (trash_only && mirror)) { refused.push_back({{"image", u}, {"code", "read_only"}}); continue; }
+        if (trash_only) {
+            if (!s.i64(4)) { refused.push_back({{"image", u}, {"code", "not_trashed"}}); continue; }
+            // An old offline row has no trustworthy identity. Refuse just that
+            // watched record rather than letting its next scan resurrect it.
+            if (!watched.empty()) {
+                auto q = db_.prepare("SELECT 1 FROM image_identity WHERE image_id=?");
+                q.bind(1, id);
+                if (!q.step()) {
+                    auto dir = resolve_location(s.i64(2));
+                    bool scanned = false;
+                    for (auto& [root, recursive] : watched)
+                        if (root == dir || (recursive && is_prefix_dir(root, dir))) { scanned = true; break; }
+                    if (scanned) { refused.push_back({{"image", u}, {"code", "identity_unavailable"}}); continue; }
+                }
+            }
+            auto save = db_.prepare("INSERT OR IGNORE INTO scan_exclusion SELECT identity FROM image_identity WHERE image_id=?");
+            save.bind(1, id);
+            save.run();
+            auto batch = db_.prepare("SELECT c.id FROM collection_image ci JOIN collection c ON ci.collection_id=c.id"
+                                      " JOIN collection p ON c.parent_id=p.id WHERE ci.image_id=? AND c.kind='album'"
+                                      " AND c.origin='local' AND p.kind='recent_imports' AND p.origin='local'");
+            batch.bind(1, id);
+            while (batch.step()) batches.insert(batch.i64(0));
+        } else {
+            std::error_code ec;
+            if (fs::exists(join_path(resolve_location(s.i64(2)), s.text(3)), ec)) {
+                refused.push_back({{"image", u}, {"code", "file_present"}});
+                continue;
+            }
         }
         for (const char* sql : {"DELETE FROM edit WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
                                 "DELETE FROM variant_keyword WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
@@ -1740,6 +1854,13 @@ Json Library::remove_images(const Json& params) {
             d.run();
         }
         ++removed;
+    }
+    for (auto id : batches) {
+        auto d = db_.prepare("DELETE FROM collection WHERE id=? AND NOT EXISTS"
+                             " (SELECT 1 FROM collection_image WHERE collection_id=collection.id)"
+                             " AND NOT EXISTS (SELECT 1 FROM collection c WHERE c.parent_id=collection.id)");
+        d.bind(1, id);
+        d.run();
     }
     t.commit();
     return {{"removed", removed}, {"refused", refused}, {"files_moved", false}};
@@ -1898,7 +2019,7 @@ int64_t Library::ensure_folder(int64_t location_id) {
     return id;
 }
 
-Json Library::add_images(const Json& params) {
+Json Library::add_images(const Json& params, bool scan) {
     if (!params.contains("items") || !params["items"].is_array()) throw ApiError("invalid_params", "'items' must be an array");
     std::string mode = params.value("mode", std::string("reference"));
     if (mode != "reference" && mode != "copy") throw ApiError("invalid_params", "mode must be 'reference' or 'copy'");
@@ -1923,6 +2044,8 @@ Json Library::add_images(const Json& params) {
     {
     Transaction t(db_);
     const double now = now_unix();
+    const bool track = meta("schema_version") == "4";
+    ScanIdentity scan_identity;
     for (auto& item : params["items"]) {
         std::string path = item.is_string() ? item.get<std::string>() : item.value("path", std::string());
         Json r{{"path", path}};
@@ -1958,6 +2081,13 @@ Json Library::add_images(const Json& params) {
                 results.push_back(r);
                 continue;
             }
+        }
+        const auto identity = track ? scan_identity(target.string()) : std::string();
+        if (!identity.empty()) {
+            auto exclusion = db_.prepare(scan ? "SELECT 1 FROM scan_exclusion WHERE identity=?"
+                                              : "DELETE FROM scan_exclusion WHERE identity=?");
+            exclusion.bind(1, identity);
+            if (exclusion.step()) continue;
         }
         Json found = lookup({{"paths", Json::array({target.string()})}})["results"][0];
         if (found["found"].get<bool>() && found["match"]["origin_state"] == "present") {
@@ -1997,6 +2127,11 @@ Json Library::add_images(const Json& params) {
             .bind(21, meta_in.empty() ? std::optional<double>() : std::optional<double>(now));
         ins.run();
         int64_t iid = db_.last_insert_id();
+        if (!identity.empty()) {
+            auto save = db_.prepare("INSERT INTO image_identity VALUES (?, ?)");
+            save.bind(1, iid).bind(2, identity);
+            save.run();
+        }
         added_ids.push_back(iid);
         auto vi = db_.prepare("INSERT INTO variant(uuid, image_id, position, created_at) VALUES (?, ?, 1, ?)");
         vi.bind(1, vuuid).bind(2, iid).bind(3, now);
@@ -2106,6 +2241,7 @@ Json Library::collection_update(const Json& params) {
 }
 
 Json Library::collection_delete(const Json& params) {
+    require_own_library();
     std::string kind, origin;
     int64_t id = collection_id(need_string(params, "collection"), &kind, &origin);
     if (origin != "local") throw ApiError("read_only", "Capture One's collections are read-only");
@@ -2305,7 +2441,7 @@ Json Library::session_scan(const Json& params) {
     std::sort(found.begin(), found.end());
     Json items = Json::array();
     for (auto& f : found) items.push_back(f);
-    Json added = add_images({{"items", items}, {"mode", "reference"}, {"recent_import", false}});
+    Json added = add_images({{"items", items}, {"mode", "reference"}, {"recent_import", false}}, true);
     int64_t missing = 0;
     {
         if (!locations_) build_location_cache();
@@ -2820,7 +2956,15 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
         // albums and edit stay with the photograph.
         auto mv = db_.prepare("UPDATE image SET previous_location_id = location_id, location_id = ?, file_name = ?,"
                               " origin_state = 'present' WHERE id = ?");
+        const bool track = meta("schema_version") == "4";
+        ScanIdentity scan_identity;
         for (auto& f : fresh) {
+            // An excluded file must not absorb a vanished namesake via move detection.
+            if (track && !vanished.empty()) {
+                auto skip = db_.prepare("SELECT 1 FROM scan_exclusion WHERE identity=?");
+                skip.bind(1, scan_identity(f));
+                if (skip.step()) continue;
+            }
             fs::path fp(f);
             int64_t size = int64_t(fs::file_size(fp, ec));
             if (ec) { ec.clear(); to_add.push_back(f); continue; }
@@ -2849,7 +2993,7 @@ Json Library::sync_tree(const std::string& root, bool recursive, const std::set<
     if (!to_add.empty()) {
         Json items = Json::array();
         for (auto& f : to_add) items.push_back(f);
-        Json a = add_images({{"items", items}, {"mode", "reference"}, {"recent_import", recent_import}});
+        Json a = add_images({{"items", items}, {"mode", "reference"}, {"recent_import", recent_import}}, true);
         added = a["added"].get<int64_t>();
         if (a.contains("recent_import")) report["recent_import"] = a["recent_import"];
     }
