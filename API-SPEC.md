@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Version** | 0.5.1: `abi` 1, library `schema` 4 (`sdk.version` reports them) |
+| **Version** | 0.5.2, `abi` 1, library `schema` 4 (`sdk.version` reports them) |
 | **Transports** | the C ABI in `include/spklib/spklib.h`, and `spklib-host` over stdio. One method table serves both |
 | **Licence** | MIT, like the rest of this repository |
 | **Used by** | SpektraLab 2.0, which bundles `spklib-host` as a helper; see its `API-SPEC-library-helper.md` for how the app runs its library on this API |
@@ -10,6 +10,10 @@
 A change to a method's params or result, or to an error code, bumps `abi`. A change to the library
 file format bumps `schema`. Opening schema 1 or 2 migrates to schema 3 as before. Schema 3 remains readable and writable
 on open. An older SDK refuses schema 4. The caller must obtain consent before `library.upgrade`.
+
+**0.5.2** adds `images.move_to_system_trash` for confirmed deletion on macOS and
+`capture_one.copy_independent` to copy both the library and its photos. Check `sdk.methods`
+for each method. Existing clients retain their original record-only operations.
 
 **0.5.1** returns `rejected` per variant in list and detail, and `clock_offset` on full images.
 The `rejected: true` filter matches on the same variant as rating and colour. The `rejected` facet counts
@@ -66,7 +70,8 @@ One surface, two transports:
 Error codes: `not_found`, `invalid_params`, `read_only`, `conflict`, `source_busy`, `unsupported`,
 `exists`, `in_use`, `ambiguous`, `cross_volume`, `io`, `internal`, `unknown_method`, `last_variant` (0.4.0).
 
-Handles: `library.create`, `library.open`, `capture_one.link` and `capture_one.copy` return `{"library": "L1", "info": …}`.
+`library.create`, `library.open`, `capture_one.link`, `capture_one.copy` and
+`capture_one.copy_independent` return `{"library": "L1", "info": …}`.
 Every method marked *L* below takes that handle as `library`. Opening a library that is already open
 returns its handle.
 
@@ -101,6 +106,8 @@ times are UTC (`…Z`).
 | `edit.delete` | L | `variant` | `deleted` | edit |
 | `meta.set` | L | `variants[]` or `images[]` (→ first variant); `rating` 0–5 / null, `color_tag` 0–7 / null | `updated` | overrides |
 | `images.trash` | L | `images[]`, `trashed` true / false / null | `updated`, `files_moved: false` | override |
+| `images.move_to_system_trash` | L | `items[] {image, path}` with the UUID and absolute path shown at confirmation | `removed`, `files_moved`, `refused[] {image, code}` | Schema 4. Moves confirmed local photos to macOS Trash and removes their records individually. See [System Trash](#system-trash) |
+| `capture_one.copy_independent` | | `kind` (`catalog` or `session`), `source`, `path`, `name`?, `mirror` (required for sessions) | handle, `info`, `report` with `images` and `files_copied` | New standalone library with copies of the photos. See [Independent copies](#independent-copies) |
 | `library.adjust` | L | `kind` (reject or clock), `changes[] {id, from, to}` | `updated`, `files_moved: false` | 0.5.1. Independent schema 4 only. For reject, variant UUID and 0/1. For clock, image UUID and signed 32-bit cumulative seconds, stored as clock_offset. Shifts the local capture time by to minus from. Repeated IDs are invalid. Stale values or unavailable targets abort the transaction with conflict. Swap from/to for undo. |
 | `library.upgrade` | L | — | `schema_version: 4` | Explicit, atomic, idempotent, independent libraries only |
 | `images.forget_trashed` | L | `images[]` | `removed`, `refused[] {image, code}`, `files_moved: false`. Codes are `not_found`, `read_only`, `not_trashed`, `identity_unavailable` | Schema 4. Deduplicates UUIDs and checks current effective Trash membership inside the transaction. Removes local records with variants, edits, keywords and memberships. Only emptied local Recent Imports batches are pruned. No filesystem access. |
@@ -170,6 +177,51 @@ packages are not walked), and each `folders.sync` compares the folder with the l
 
 `folders.sync` never writes a file. A session's own folder is synced the same way, with every watched
 folder, when no `folder` is named.
+
+## System Trash
+
+`images.trash` and Put Back change only a flag. Obtain explicit confirmation of the affected
+originals before calling `images.move_to_system_trash`. Referenced files can live outside the
+library. The helper uses the stored location as the only source of paths and checks the supplied
+path for equality. Conflicting paths for one UUID invalidate the whole request. Exact duplicates
+count once. A Capture One mirror returns a top-level `read_only` error. Schema 3 returns
+`unsupported` until the user authorizes an upgrade.
+
+For each UUID, a write transaction checks membership and file identity again, uses Foundation to
+move the photo to macOS Trash, then removes the image, variants, edits, memberships and any newly
+empty local import batches. There is no permanent-delete fallback. The caller must inspect
+`refused`, even on a successful response. `removed` counts committed record removals only.
+`files_moved` is true if at least one move succeeded or needs inspection.
+
+| Refusal | What remains |
+|---|---|
+| `not_found`, `not_trashed` | The row is absent or outside Trash. No move was attempted. |
+| `read_only` | References to Capture One, paths inside its packages or session folders, and paths already in system Trash stay protected. |
+| `changed`, `unavailable`, `identity_unavailable` | The path or identity changed, the photo is unavailable or the original identity was never recorded. The row stays. |
+| `trash_failed` | macOS refused the move. The row stays. |
+| `record_failed` | A database error rolled back the change. The file was restored at its original path. |
+| `check_trash` | The move could not be verified or safely reversed. Inspect macOS Trash and the original folder. The row stays and an existing file is never overwritten. |
+
+Filesystem moves and SQLite commits are separate. After an interrupted operation, check the original
+path and macOS Trash before retrying. Restoring a photo in Finder after a successful deletion does
+not recover its deleted library metadata.
+
+## Independent copies
+
+Choose a new destination with an existing parent outside Capture One and macOS Trash.
+For a catalog pass the package or database as `source` and a new `.spkcatalog` as `path`.
+The catalog snapshot carries variants and albums. An optional matching mirror also carries local
+ratings and edits. Photos are copied into `Originals/<location ID>` in the new catalog.
+
+For a session, pass its root directory containing a `.cosessiondb` and the open SpektraLab catalog
+handle watching that directory as `mirror`. The helper snapshots that index, refreshes only the
+copy and builds a new session folder at `path`. It preserves indexed photo subfolders, local edits
+and ratings. Photos under `Trash/` remain in SpektraLab Trash. Capture One's session database,
+adjustments and previews are excluded.
+
+The destination is installed only after the photos have independent identities. Offline originals
+and conflicts can prevent the copy. A successful copy has `copied_from: null` and cannot be updated
+from Capture One. Use `capture_one.copy` for the existing reference-based catalog workflow.
 
 ## Copies (0.3.0)
 

@@ -83,6 +83,9 @@ public:
     /// overrides and edits. Fills `report`.
     static std::unique_ptr<Library> copy_capture_one(const std::string& source, const std::string& path,
                                                      const Json& options, Library* mirror, Json& report);
+    /// Snapshot the library and its files. This copy has no write-back or update link.
+    static std::unique_ptr<Library> independent_copy(const std::string& source, const std::string& path,
+                                                     const Json& params, Library* mirror, Json& report);
     /// Bring in what changed in the Capture One catalog since the copy or the
     /// last update. SpektraLab wins: a field is taken from Capture One only
     /// where the copy still holds the value Capture One had before.
@@ -112,6 +115,7 @@ public:
     Json upgrade();
     Json adjust(const Json& params);
     Json remove_images(const Json& params, bool trash_only = false);
+    Json move_to_system_trash(const Json& params);
     Json variant_create(const Json& params);
     /// Delete one variant, never its file or its image's last present one (0.4.0).
     Json variant_delete(const Json& params);

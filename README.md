@@ -13,13 +13,19 @@ spklib never writes to a Capture One catalog.
 ./build.sh                 build/libspklib.a, build/spklib-host, build/spklib-tests (this Mac's arch)
 ./build.sh universal       arm64 + x86_64, lipo'd into build/universal/
 ./build.sh test            build and run the tests
+python3 tests/system_trash.py   test macOS Trash on a disposable APFS disk image
 SPKLIB_C1_CATALOG="/path/to/Capture One Catalog.cocatalog" ./build/spklib-tests
 swift tests/host_smoke.swift build/spklib-host "<catalog>.cocatalog"
 build/spklib-host probe "<catalog>.cocatalog"
 ```
 
-You need Xcode's clang and the system SQLite. CMake and package managers are not used.
+You need Xcode's clang, Foundation, Core Foundation and the system SQLite. CMake and package managers are not used.
 nlohmann/json 3.12.0 is vendored in `third_party/` (MIT).
+
+The [system Trash check](tests/system_trash.py) uses `hdiutil` on macOS and Python 3.9 or newer.
+It creates its own photos, catalogs and sessions and checks recovery on that volume only.
+Run as a regular user so that denied moves exercise file permissions. See the
+[API spec](API-SPEC.md#system-trash) for the two-stage delete and independent Capture One copies.
 
 | Document | What it covers |
 |---|---|

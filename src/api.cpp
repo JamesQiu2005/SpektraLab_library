@@ -30,6 +30,7 @@ const std::map<std::string, Method>& table() {
         {"capture_one.probe", {false, false, "read a Capture One catalog's version, counts and verdict (via a snapshot)"}},
         {"capture_one.link", {false, true, "create or reopen the SpektraLab library mirroring a Capture One catalog, and sync it"}},
         {"capture_one.copy", {false, true, "copy a Capture One catalog into a new, independent SpektraLab catalog that can be updated from it"}},
+        {"capture_one.copy_independent", {false, true, "create a standalone catalog or session with its own photos"}},
         {"capture_one.update", {true, true, "bring a copied catalog up to date with its Capture One catalog; SpektraLab's changes win"}},
         {"library.create", {false, true, "create a SpektraLab catalog or session"}},
         {"library.open", {false, false, "open a SpektraLab catalog or session"}},
@@ -52,6 +53,7 @@ const std::map<std::string, Method>& table() {
         {"library.adjust", {true, true, "atomic local rejection flags or capture clock offsets"}},
         {"library.upgrade", {true, true, "enable record-only removal after explicit consent"}},
         {"images.forget_trashed", {true, true, "forget local trashed records, never files"}},
+        {"images.move_to_system_trash", {true, true, "move confirmed local photos to macOS Trash, then remove their records"}},
         {"images.remove", {true, true, "forget SpektraLab's images whose file is gone (no file is touched)"}},
         {"variant.create", {true, true, "a new SpektraLab variant of an image, optionally copying an edit"}},
         {"variant.delete", {true, true, "delete one variant with its edit and keywords (never a file, never the last)"}},
@@ -186,11 +188,11 @@ Json Context::call(const std::string& method, const Json& params_in) {
         out["sync"] = report;
         return out;
     }
-    if (method == "capture_one.copy") {
+    if (method == "capture_one.copy" || method == "capture_one.copy_independent") {
         std::string source = params.value("source", std::string());
         if (source.empty()) throw ApiError("invalid_params", "'source' is required");
         std::string path = params.value("path", std::string());
-        if (path.empty()) throw ApiError("invalid_params", "'path' (the new .spkcatalog) is required");
+        if (path.empty()) throw ApiError("invalid_params", "'path' (the new library) is required");
         Library* mirror = nullptr;
         if (params.contains("mirror") && !params["mirror"].is_null()) {
             if (!params["mirror"].is_string()) throw ApiError("invalid_params", "'mirror' is a library handle");
@@ -199,7 +201,9 @@ Json Context::call(const std::string& method, const Json& params_in) {
             mirror = it->second.get();
         }
         Json report;
-        Json out = open_library(Library::copy_capture_one(source, path, params, mirror, report));
+        Json out = open_library(method == "capture_one.copy_independent"
+                                ? Library::independent_copy(source, path, params, mirror, report)
+                                : Library::copy_capture_one(source, path, params, mirror, report));
         out["report"] = report;
         return out;
     }
@@ -248,6 +252,7 @@ Json Context::call(const std::string& method, const Json& params_in) {
     if (method == "library.adjust") return l.adjust(params);
     if (method == "library.upgrade") return l.upgrade();
     if (method == "images.forget_trashed") return l.remove_images(params, true);
+    if (method == "images.move_to_system_trash") return l.move_to_system_trash(params);
     if (method == "images.remove") return l.remove_images(params);
     if (method == "variant.create") return l.variant_create(params);
     if (method == "variant.delete") return l.variant_delete(params);

@@ -363,7 +363,11 @@ struct ScanIdentity {
     std::map<dev_t, std::string> volumes;
     std::string operator()(const std::string& path) {
         struct stat st {};
-        if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || !st.st_ino || !st.st_birthtimespec.tv_sec) return {};
+        if (::stat(path.c_str(), &st) != 0) return {};
+        return key(path, st);
+    }
+    std::string key(const std::string& path, const struct stat& st) {
+        if (!S_ISREG(st.st_mode) || !st.st_ino || !st.st_birthtimespec.tv_sec) return {};
         auto it = volumes.find(st.st_dev);
         if (it == volumes.end()) {
             struct statfs mount {};
@@ -542,17 +546,21 @@ struct Library::LocationCache {
     std::unordered_map<std::string, std::vector<int64_t>> by_dir;  // nfc(folder) -> ids
 };
 
+// Columns starting at index are base, root, path and relinked_dir.
+static std::string location_dir(Stmt& row, int index, const std::string& library, const std::string& package) {
+    const auto base = row.text(index), root = row.text(index + 1), path = row.text(index + 2);
+    if (base == "library") return join_path(library, path);
+    if (base == "origin") return join_path(package, path);
+    return row.is_null(index + 3) ? join_path(root.empty() ? "/" : root, path) : row.text(index + 3);
+}
+
 void Library::build_location_cache() {
     auto cache = std::make_shared<LocationCache>();
     std::string lib = path_;
     std::string pkg = origin_package();
     auto s = db_.prepare("SELECT id, base, root, path, relinked_dir FROM path_location");
     while (s.step()) {
-        std::string base = s.text(1), root = s.text(2);
-        std::string dir = base == "library" ? join_path(lib, s.text(3))
-                        : base == "origin"  ? join_path(pkg, s.text(3))
-                        : !s.is_null(4)     ? s.text(4)
-                                            : join_path(root.empty() ? "/" : root, s.text(3));
+        std::string dir = location_dir(s, 1, lib, pkg);
         cache->dir[s.i64(0)] = dir;
         cache->by_dir[nfc(dir)].push_back(s.i64(0));
     }
@@ -1806,7 +1814,10 @@ Json Library::set_trashed(const Json& params) {
         throw ApiError("invalid_params", "'trashed' must be true, false or null (null follows Capture One)");
     Transaction t(db_);
     bool snapshot = params["trashed"] == true;
-    if (snapshot) db_.exec(kIdentityCache);
+    if (snapshot) {
+        db_.exec(kIdentityCache);
+        locations_.reset();
+    }
     ScanIdentity scan_identity;
     auto s = db_.prepare("UPDATE image SET trashed = ? WHERE id = ?");
     for (auto& u : uuids) {
@@ -1815,9 +1826,16 @@ Json Library::set_trashed(const Json& params) {
             auto q = db_.prepare("SELECT location_id, file_name FROM image WHERE id=? AND COALESCE(trashed,origin_trashed)=0");
             q.bind(1, id);
             if (q.step()) {
-                auto key = scan_identity(join_path(resolve_location(q.i64(0)), q.text(1)));
+                const auto name = q.text(1);
+                auto key = scan_identity(join_path(resolve_location(q.i64(0)), name));
                 if (!key.empty()) {
-                    auto save = db_.prepare("INSERT OR IGNORE INTO image_identity VALUES (?, ?)");
+                    // The app rewrites its own recipe files by atomic replacement
+                    // on edit. Snapshot those on first flag only. For photographs
+                    // the identity recorded at import remains authoritative.
+                    const auto ext = lower_ext(name);
+                    auto save = db_.prepare(ext == "spektrapair" || ext == "spektradouble"
+                        ? "INSERT OR REPLACE INTO image_identity VALUES (?, ?)"
+                        : "INSERT OR IGNORE INTO image_identity VALUES (?, ?)");
                     save.bind(1, id).bind(2, key);
                     save.run();
                 }
@@ -1830,6 +1848,163 @@ Json Library::set_trashed(const Json& params) {
     }
     t.commit();
     return {{"updated", uuids.size()}, {"files_moved", false}};
+}
+
+bool trash_file(const std::string& path, std::string& destination);
+
+namespace {
+// Shared by the two record-only methods and the separate, confirmed file move.
+// No client can pass a file path to these SQL operations.
+void collect_imports(Db& db, int64_t id, std::set<int64_t>& batches) {
+    auto batch = db.prepare("SELECT c.id FROM collection_image ci JOIN collection c ON ci.collection_id=c.id"
+                            " JOIN collection p ON c.parent_id=p.id WHERE ci.image_id=? AND c.kind='album'"
+                            " AND c.origin='local' AND p.kind='recent_imports' AND p.origin='local'");
+    batch.bind(1, id);
+    while (batch.step()) batches.insert(batch.i64(0));
+}
+
+void erase_image(Db& db, int64_t id) {
+    for (const char* sql : {"DELETE FROM edit WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
+                            "DELETE FROM variant_keyword WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
+                            "DELETE FROM variant WHERE image_id = ?", "DELETE FROM collection_image WHERE image_id = ?",
+                            "DELETE FROM fs_intent WHERE image_id = ?", "DELETE FROM image WHERE id = ?"}) {
+        auto d = db.prepare(sql);
+        d.bind(1, id);
+        d.run();
+    }
+    if (db.changes() != 1) throw ApiError("conflict", "the image changed");
+}
+
+void prune_imports(Db& db, const std::set<int64_t>& batches) {
+    for (auto id : batches) {
+        auto d = db.prepare("DELETE FROM collection WHERE id=? AND NOT EXISTS"
+                            " (SELECT 1 FROM collection_image WHERE collection_id=collection.id)"
+                            " AND NOT EXISTS (SELECT 1 FROM collection c WHERE c.parent_id=collection.id)");
+        d.bind(1, id);
+        d.run();
+    }
+}
+
+// Treat files in a Capture One package or session as protected even if they
+// entered the library through a folder reference. Never trash something
+// already inside the system Trash, a directory, a sidecar or a symlink.
+bool protected_parent(fs::path dir, std::map<fs::path, bool>& known) {
+    if (dir.empty() || dir == dir.root_path()) return false;
+    if (auto it = known.find(dir); it != known.end()) return it->second;
+    auto leaf = dir.filename().string();
+    auto ext = lower_ext(leaf);
+    bool held = ext == "cocatalog" || (leaf.starts_with('.') && (ext == "trash" || ext == "trashes"));
+    // Do not require permission to enumerate every ancestor of a user-selected file.
+    std::error_code ec;
+    if (!held) {
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            auto ext = lower_ext(it->path().filename().string());
+            if (ext == "cosessiondb" || ext == "cocatalogdb") { held = true; break; }
+        }
+    }
+    return known[dir] = held || protected_parent(dir.parent_path(), known);
+}
+
+// Keep the candidate open across the system call, without reading a single
+// pixel. F_GETPATH can verify a move even if we can't list the user's Trash.
+struct OpenPhoto {
+    explicit OpenPhoto(const std::string& path)
+        : fd(::open(path.c_str(), O_EVTONLY | O_NOFOLLOW | O_CLOEXEC)) {}
+    OpenPhoto(const OpenPhoto&) = delete;
+    OpenPhoto& operator=(const OpenPhoto&) = delete;
+    ~OpenPhoto() { if (fd >= 0) ::close(fd); }
+    int fd;
+};
+}  // namespace
+
+Json Library::move_to_system_trash(const Json& params) {
+    require_own_library();
+    if (meta("schema_version") != "4")
+        throw ApiError("unsupported", "upgrade the library before deleting photos");
+    if (!params.contains("items") || !params["items"].is_array() || params["items"].empty())
+        throw ApiError("invalid_params", "give the confirmed image IDs and paths");
+    // Validate the entire request before the first move. Only database paths
+    // are passed to Foundation. A caller's path is a precondition, never a target.
+    std::map<std::string, std::string> items;
+    for (auto& item : params["items"]) {
+        auto id = need_string(item, "image"), path = need_string(item, "path");
+        auto [it, inserted] = items.emplace(id, path);
+        if ((!inserted && it->second != path) || path.find('\0') != std::string::npos || !fs::path(path).is_absolute())
+            throw ApiError("invalid_params", "expected one absolute path per image");
+    }
+
+    Json refused = Json::array();
+    int64_t removed = 0;
+    bool check_trash = false;
+    std::map<fs::path, bool> protected_dirs;
+    locations_.reset();
+    // Each transaction holds the library's writer lock through exactly one
+    // move. A Put Back, relink or edit may not slip between check and commit.
+    for (auto& [uuid, expected] : items) {
+        auto refuse = [&](const char* code) { refused.push_back({{"image", uuid}, {"code", code}}); };
+        Transaction t(db_);
+        auto q = db_.prepare("SELECT i.id, i.origin, i.origin_state, COALESCE(i.trashed,i.origin_trashed),"
+                             " i.location_id, i.file_name, f.identity, EXISTS(SELECT 1 FROM copy_source c"
+                             " WHERE c.tbl='image' AND c.row_uuid=i.uuid), p.base, p.root, p.path, p.relinked_dir"
+                             " FROM image i JOIN path_location p ON p.id=i.location_id LEFT JOIN image_identity f"
+                             " ON f.image_id=i.id WHERE i.uuid=?");
+        q.bind(1, uuid);
+        if (!q.step()) { refuse("not_found"); continue; }
+        if (q.text(1) != "local" || q.i64(7) || q.text(8) == "origin") { refuse("read_only"); continue; }
+        if (!q.i64(3)) { refuse("not_trashed"); continue; }
+        const auto id = q.i64(0);
+        // Another process may relink a folder between two per-photo commits.
+        // Read this row under the writer lock, even when the cache is warm.
+        const auto name = q.text(5), dir = location_dir(q, 8, path_, {}), path = join_path(dir, name);
+        if (q.text(2) != "present" || dir.empty() || path != expected || name != fs::path(name).filename()
+            || fs::path(path).lexically_normal() != path
+            || (kind_for_extension(name) == "other" && lower_ext(name) != "spektradouble")) {
+            refuse("changed"); continue;
+        }
+        const auto identity = q.text(6);
+        if (identity.empty()) { refuse("identity_unavailable"); continue; }
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) || !S_ISREG(st.st_mode)) { refuse("unavailable"); continue; }
+        std::error_code ec;
+        const auto canonical = fs::canonical(dir, ec);
+        if (ec || protected_parent(canonical, protected_dirs)) { refuse("read_only"); continue; }
+        std::set<int64_t> batches;
+        collect_imports(db_, id, batches);
+        ScanIdentity identify;
+        OpenPhoto photo(path);
+        if (photo.fd < 0 || ::fstat(photo.fd, &st)) { refuse("unavailable"); continue; }
+        if (identify.key(path, st) != identity) { refuse("changed"); continue; }
+        std::string moved;
+        if (!trash_file(path, moved)) { refuse("trash_failed"); continue; }
+        auto uncertain = [&] { check_trash = true; refuse("check_trash"); };
+        // Never overwrite a replacement, even while recovering a failed
+        // database commit. A file that cannot be restored stays in Trash.
+        auto restore = [&] {
+            return ::renamex_np(moved.c_str(), path.c_str(), RENAME_EXCL) == 0;
+        };
+        if (moved.empty() || ::lstat(path.c_str(), &st) == 0 || errno != ENOENT) {
+            uncertain(); continue;
+        }
+        // A replacement racing the system move must never drop the record.
+        const auto after = identify(moved);
+        if (!after.empty() && after != identity) {
+            if (restore()) refuse("changed"); else uncertain();
+            continue;
+        }
+        if (after.empty()) {
+            char actual[MAXPATHLEN]{};
+            if (::fcntl(photo.fd, F_GETPATH, actual) || nfc(actual) != nfc(moved)) { uncertain(); continue; }
+        }
+        try {
+            erase_image(db_, id);
+            prune_imports(db_, batches);
+            t.commit();
+            ++removed;
+        } catch (...) {
+            if (restore()) refuse("record_failed"); else uncertain();
+        }
+    }
+    return {{"removed", removed}, {"refused", refused}, {"files_moved", removed > 0 || check_trash}};
 }
 
 /// Forget images whose file is gone (0.3.1): the rows, their variants, edits,
@@ -1879,11 +2054,7 @@ Json Library::remove_images(const Json& params, bool trash_only) {
             auto save = db_.prepare("INSERT OR IGNORE INTO scan_exclusion SELECT identity FROM image_identity WHERE image_id=?");
             save.bind(1, id);
             save.run();
-            auto batch = db_.prepare("SELECT c.id FROM collection_image ci JOIN collection c ON ci.collection_id=c.id"
-                                      " JOIN collection p ON c.parent_id=p.id WHERE ci.image_id=? AND c.kind='album'"
-                                      " AND c.origin='local' AND p.kind='recent_imports' AND p.origin='local'");
-            batch.bind(1, id);
-            while (batch.step()) batches.insert(batch.i64(0));
+            collect_imports(db_, id, batches);
         } else {
             std::error_code ec;
             if (fs::exists(join_path(resolve_location(s.i64(2)), s.text(3)), ec)) {
@@ -1891,23 +2062,10 @@ Json Library::remove_images(const Json& params, bool trash_only) {
                 continue;
             }
         }
-        for (const char* sql : {"DELETE FROM edit WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
-                                "DELETE FROM variant_keyword WHERE variant_id IN (SELECT id FROM variant WHERE image_id = ?)",
-                                "DELETE FROM variant WHERE image_id = ?", "DELETE FROM collection_image WHERE image_id = ?",
-                                "DELETE FROM fs_intent WHERE image_id = ?", "DELETE FROM image WHERE id = ?"}) {
-            auto d = db_.prepare(sql);
-            d.bind(1, id);
-            d.run();
-        }
+        erase_image(db_, id);
         ++removed;
     }
-    for (auto id : batches) {
-        auto d = db_.prepare("DELETE FROM collection WHERE id=? AND NOT EXISTS"
-                             " (SELECT 1 FROM collection_image WHERE collection_id=collection.id)"
-                             " AND NOT EXISTS (SELECT 1 FROM collection c WHERE c.parent_id=collection.id)");
-        d.bind(1, id);
-        d.run();
-    }
+    prune_imports(db_, batches);
     t.commit();
     return {{"removed", removed}, {"refused", refused}, {"files_moved", false}};
 }
@@ -4089,6 +4247,161 @@ std::unique_ptr<Library> Library::copy_capture_one(const std::string& source, co
     }
     lib->locations_.reset();
     return lib;
+}
+
+// An independent copy for culling owns both the records and the photos. The
+// ordinary updatable Capture One copy deliberately retains its references.
+std::unique_ptr<Library> Library::independent_copy(const std::string& source, const std::string& path,
+                                                  const Json& params, Library* mirror, Json& report) {
+    const std::string kind = need_string(params, "kind");
+    if (kind != "session" && kind != "catalog") throw ApiError("invalid_params", "expected catalog or session");
+    const bool session = kind == "session";
+    if (source.find('\0') != std::string::npos || path.find('\0') != std::string::npos)
+        throw ApiError("invalid_params", "invalid source or destination path");
+    fs::path target = fs::absolute(path).lexically_normal();
+    if (target.filename().empty()) target = target.parent_path();
+    if (!session && target.extension() != ".spkcatalog") target += ".spkcatalog";
+    if (fs::exists(target) || fs::is_symlink(target)) throw ApiError("exists", "choose a new destination");
+    std::map<fs::path, bool> checked;
+    if (protected_parent(fs::canonical(target.parent_path()), checked))
+        throw ApiError("read_only", "choose a destination outside Capture One and Trash");
+
+    const auto source_root = fs::canonical(source);
+    if (session) {
+        if (!mirror || mirror->kind_ != "catalog" || mirror->meta("origin_kind") != "none" ||
+            !mirror->meta("copied_from").empty() || !fs::is_directory(source_root))
+            throw ApiError("invalid_params", "use the open Capture One session's folder mirror");
+        bool document = false;
+        for (const auto& entry : fs::directory_iterator(source_root))
+            if (lower_ext(entry.path().filename().string()) == "cosessiondb" && entry.is_regular_file()) document = true;
+        auto q = mirror->db_.prepare("SELECT location_id FROM watched_folder");
+        if (!document || !q.step() || fs::canonical(mirror->resolve_location(q.i64(0))) != source_root || q.step())
+            throw ApiError("conflict", "the open session and its folder do not match");
+    }
+    // Build out of sight on the destination volume. A failed copy leaves the
+    // source untouched and never replaces a pre-existing directory.
+    const auto stage = target.parent_path() / (".spklib-copy-" + new_uuid());
+    if (::mkdir(stage.c_str(), 0700)) throw ApiError("io", "cannot prepare the copy");
+    const auto temp = stage / target.filename();
+    std::error_code ec;
+    try {
+        std::unique_ptr<Library> lib;
+        if (session) {
+            // This is the app's catalog of references to the folder. No
+            // Capture One session database or adjustment file is opened.
+            fs::create_directory(temp);
+            Db db(database_path(temp.string(), kind), Db::Mode::Create);
+            auto backup = sqlite3_backup_init(db.raw(), "main", mirror->db_.raw(), "main");
+            if (!backup) throw ApiError("io", "cannot snapshot the session index");
+            auto rc = sqlite3_backup_step(backup, -1);
+            if (sqlite3_backup_finish(backup) != SQLITE_OK || rc != SQLITE_DONE)
+                throw ApiError("source_busy", "the session index changed during its copy");
+            lib.reset(new Library(temp.string(), kind, std::move(db)));
+            lib->upgrade(); // Only the newly-created copy, never the mirror.
+            // Refresh only this copy of the index, before rebasing the
+            // watched paths. The source is never opened for writing.
+            auto selected = lib->db_.prepare("SELECT id FROM watched_folder");
+            if (!selected.step()) throw ApiError("conflict", "the source session is no longer watched");
+            const auto sync = lib->sync_watched(selected.i64(0), false);
+            if (sync.value("offline", false) || sync.value("removed", int64_t(0)))
+                throw ApiError("not_found", "the source session is offline");
+            report = Json::object();
+        } else {
+            lib = copy_capture_one(source, temp.string(), params, mirror, report);
+        }
+        {
+            Transaction t(lib->db_);
+            lib->build_location_cache();
+            if (session) {
+                lib->set_meta_value("uuid", new_uuid());
+                lib->set_meta_value("kind", "session");
+                lib->set_meta_value("name", params.value("name", target.filename().string()));
+                lib->db_.exec("DELETE FROM watched_folder; DELETE FROM scan_exclusion; DELETE FROM fs_intent;"
+                              " DELETE FROM collection WHERE kind='in_library'");
+            }
+            lib->db_.exec("DELETE FROM image_identity");
+            auto remember = lib->db_.prepare("INSERT INTO image_identity(image_id, identity) VALUES (?, ?)");
+            auto locations = lib->db_.prepare("SELECT id FROM path_location ORDER BY id");
+            auto files = lib->db_.prepare("SELECT id, file_name, origin_state FROM image WHERE location_id=?");
+            auto relocate = lib->db_.prepare("UPDATE path_location SET base='library', root='', path=?,"
+                                              " relinked_dir=NULL, volume=NULL WHERE id=?");
+            ScanIdentity identify;
+            int64_t count = 0;
+            while (locations.step()) {
+                const int64_t id = locations.i64(0);
+                fs::path dir(lib->resolve_location(id)), relative;
+                if (session) {
+                    // Keep the user's Capture/Selects/Output/Trash hierarchy
+                    // and any nonstandard subfolders. No paths may escape it.
+                    relative = dir.lexically_normal().lexically_relative(fs::path(source).lexically_normal());
+                    if (relative.empty() || *relative.begin() == "..")
+                        throw ApiError("conflict", "a session path is outside its folder");
+                    if (relative == ".") relative.clear();
+                } else {
+                    // Capture One may use the same folder name on several
+                    // volumes. The location ID prevents collisions.
+                    relative = fs::path("Originals") / std::to_string(id);
+                }
+                auto dest = temp / relative;
+                files.bind(1, id);
+                while (files.step()) {
+                    if (files.text(2) != "present") continue;
+                    const auto name = files.text(1);
+                    if (name.empty() || name.find('\0') != std::string::npos || name != fs::path(name).filename()
+                        || name == "." || name == ".." || kind_for_extension(name) == "other")
+                        throw ApiError("unsupported", "the source has an unsupported picture");
+                    auto original = dir / name, output = dest / name;
+                    if (!fs::is_regular_file(fs::symlink_status(original)) ||
+                        (session && !is_prefix_dir(source_root.string(), fs::canonical(original).string())))
+                        throw ApiError("not_found", "reconnect all original photos before copying");
+                    auto before = identify(original.string());
+                    auto size = fs::file_size(original);
+                    auto modified = fs::last_write_time(original);
+                    fs::create_directories(dest);
+                    fs::copy_file(original, output);
+                    if (before != identify(original.string()) || size != fs::file_size(output) ||
+                        modified != fs::last_write_time(original))
+                        throw ApiError("source_busy", "a picture changed while copying");
+                    auto key = identify(output.string());
+                    if (key.empty() || key == before) throw ApiError("io", "the copy has no independent file identity");
+                    remember.bind(1, files.i64(0)).bind(2, key);
+                    remember.run();
+                    ++count;
+                }
+                files.reset();
+                relocate.bind(1, relative.string()).bind(2, id);
+                relocate.run();
+            }
+            lib->db_.exec("UPDATE image SET inside_library=1; DELETE FROM copy_member; DELETE FROM copy_source;"
+                          " DELETE FROM meta WHERE key='copied_from'");
+            lib->locations_.reset();
+            if (session) {
+                auto role = lib->db_.prepare("INSERT INTO session_folder(role,location_id) VALUES(?,?)");
+                for (std::string folder : {"Capture", "Selects", "Output", "Trash"}) {
+                    fs::create_directories(temp / folder);
+                    auto location = lib->ensure_location((temp / folder).string());
+                    folder[0] = char(std::tolower(static_cast<unsigned char>(folder[0])));
+                    role.bind(1, folder).bind(2, location);
+                    role.run();
+                }
+                // A file a Capture One session already placed in its Trash
+                // remains reversible in the new library, with a new identity.
+                lib->db_.exec("UPDATE image SET trashed=1 WHERE location_id IN (SELECT id FROM path_location"
+                              " WHERE path='Trash' OR path LIKE 'Trash/%')");
+            }
+            report["images"] = count;
+            report["files_copied"] = count;
+            t.commit();
+        }
+        lib.reset();
+        if (::renamex_np(temp.c_str(), target.c_str(), RENAME_EXCL))
+            throw ApiError(errno == EEXIST ? "exists" : "io", "cannot install the completed copy");
+    } catch (...) {
+        fs::remove_all(stage, ec);
+        throw;
+    }
+    fs::remove(stage, ec);
+    return open(target.string());
 }
 
 Json Library::update_copy(const Json& params) {

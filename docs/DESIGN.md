@@ -156,7 +156,9 @@ See SESSION-DESIGN.md. Implemented for SpektraLab's own sessions:
   short.
 - **Scan.** `session.scan` picks up files a tethered camera or Finder put into the folder.
 - **Trash.** `session.trash.plan` and `session.trash.commit` hand emptying the Trash to the app, and
-  spklib forgets only files that really left.
+  spklib forgets only files that really left. In 0.5.2 the Mac app uses
+  [the shared catalog and session method](../API-SPEC.md#system-trash) for confirmed deletion.
+  An independent copy owns its files. Linked sources and updatable Capture One references stay protected.
 
 ## Licensing, and why the helper exists
 

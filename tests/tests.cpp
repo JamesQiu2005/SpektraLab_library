@@ -1442,6 +1442,92 @@ static void synthetic() {
         CHECK_EQ(read_file(file), "next");
     });
 
+    run("independent culling copy: catalog owns the originals and preserves variants", [] {
+        fs::path root = tmpdir("cull-copy");
+        FakeCatalog fc(root);
+        auto before = census(fc.package), external = census(fc.photos);
+        Ctx c;
+        const std::string M = c("capture_one.link", {{"source", fc.package.string()}, {"path", (root / "Mirror").string()}})["library"];
+        const auto dest = root / "Independent.spkcatalog";
+        Json args = {{"mirror", M}, {"source", fc.package.string()}, {"kind", "catalog"}, {"path", dest.string()}};
+        auto linked_path = c("image.get", {{"library", M}, {"image", "IMG-C"}})["path"];
+        auto items = Json::array({Json{{"image", "IMG-C"}, {"path", linked_path}}});
+        CHECK_EQ(c.err("images.move_to_system_trash", {{"library", M}, {"items", items}}), "read_only");
+        Json refs = {{"source", fc.package.string()}, {"path", (root / "Updatable.spkcatalog").string()}};
+        std::string updatable = c("capture_one.copy", refs)["library"];
+        auto guarded = c("images.move_to_system_trash", {{"library", updatable}, {"items", items}});
+        CHECK_EQ(guarded["refused"][0]["code"].get<std::string>(), "read_only");
+        CHECK(!guarded["files_moved"].get<bool>());
+        auto denied = args;
+        denied["path"] = (fc.package / "Bad.spkcatalog").string();
+        CHECK_EQ(c.err("capture_one.copy_independent", denied), "read_only");
+        auto response = c("capture_one.copy_independent", args);
+        std::string L = response["library"];
+        CHECK_EQ(response["report"]["files_copied"].get<int>(), 5);
+        CHECK(response["info"]["copied_from"].is_null());
+        CHECK_EQ(c.err("capture_one.copy_independent", args), "exists");
+        Json rows = c("images.list", {{"library", L}, {"include_trashed", true}, {"check_files", true}});
+        CHECK_EQ(rows["images"].size(), size_t(5));
+        for (auto& row : rows["images"]) {
+            CHECK(row["exists"].get<bool>());
+            auto path = row["path"].get<std::string>();
+            CHECK(path.find(dest.string() + "/Originals/") == 0);
+            auto original = c("image.get", {{"library", M}, {"image", row["uuid"]}})["path"].get<std::string>();
+            CHECK_EQ(read_file(path), read_file(original));
+            CHECK(!fs::equivalent(path, original));
+        }
+        CHECK_EQ(find_by(rows["images"], "uuid", "IMG-A")["variants"].size(), size_t(2));
+        CHECK(find_by(rows["images"], "uuid", "IMG-C")["trashed"].get<bool>());
+        CHECK_EQ(c.err("capture_one.update", {{"library", L}}), "read_only");
+        CHECK(before == census(fc.package));
+        CHECK(external == census(fc.photos));
+        fs::rename(fc.photos, root / "Offline");
+        args["path"] = (root / "Lost.spkcatalog").string();
+        CHECK(!c.err("capture_one.copy_independent", args).empty());
+        CHECK(!fs::exists(root / "Lost.spkcatalog"));
+        CHECK_EQ(c("images.list", {{"library", L}, {"check_files", true}})["images"].size(), size_t(4));
+    });
+
+    run("independent culling copy: session keeps its own paths, ratings, Trash and cache exclusions", [] {
+        auto root = tmpdir("cull-session"), src = root / "Shoot", target = root / "Local Shoot";
+        touch(src / "Shoot.cosessiondb", "do not open");
+        touch(src / "Capture/CaptureOne/Cache/1.JPG", "do not copy");
+        touch(src / "Capture/Trip/1.JPG", "picture one");
+        touch(src / "Trash/2.NEF", "picture two");
+        auto before = census(src);
+        Ctx c;
+        const std::string M = c("library.create", {{"path", (root / "Mirror").string()}})["library"];
+        c("folders.add", {{"library", M}, {"path", src.string()}, {"skip", {"CaptureOne"}}});
+        Json original = c("images.list", {{"library", M}})["images"];
+        auto v = find_by(original, "file_name", "1.JPG")["variants"][0]["uuid"].get<std::string>();
+        c("meta.set", {{"library", M}, {"variants", {v}}, {"rating", 4}});
+        Json args = {{"mirror", M}, {"source", src.string()}, {"kind", "session"}, {"path", target.string()}};
+        auto denied = args;
+        denied["path"] = (src / "Nested").string();
+        CHECK_EQ(c.err("capture_one.copy_independent", denied), "read_only");
+        auto copy = c("capture_one.copy_independent", args);
+        const std::string L = copy["library"];
+        CHECK_EQ(copy["report"]["files_copied"].get<int>(), 2);
+        CHECK_EQ(copy["info"]["kind"].get<std::string>(), "session");
+        CHECK(copy["info"]["uuid"] != c("library.info", {{"library", M}})["uuid"]);
+        CHECK(fs::exists(target / "Local Shoot.spksession"));
+        CHECK_EQ(read_file(target / "Capture/Trip/1.JPG"), "picture one");
+        CHECK_EQ(read_file(target / "Trash/2.NEF"), "picture two");
+        CHECK(!fs::exists(target / "Capture/CaptureOne"));
+        CHECK(!fs::exists(target / "Shoot.cosessiondb"));
+        CHECK_EQ(c("folders.list", {{"library", L}})["folders"].size(), size_t(0));
+        CHECK_EQ(c("folders.sync", {{"library", L}})["added"].get<int>(), 0);
+        auto rows = c("images.list", {{"library", L}, {"include_trashed", true}})["images"];
+        CHECK_EQ(rows.size(), size_t(2));
+        CHECK_EQ(find_by(rows, "file_name", "1.JPG")["rating"].get<int>(), 4);
+        CHECK(find_by(rows, "file_name", "2.NEF")["trashed"].get<bool>());
+        CHECK(before == census(src));
+        fs::rename(src / "Capture", root / "Detached");
+        args["path"] = (root / "Incomplete").string();
+        CHECK_EQ(c.err("capture_one.copy_independent", args), "not_found");
+        CHECK(!fs::exists(root / "Incomplete"));
+    });
+
     run("record removal: offline copy is independent of the mirror", [] {
         fs::path root = tmpdir("forget-copy");
         FakeCatalog fc(root);

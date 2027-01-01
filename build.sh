@@ -24,15 +24,15 @@ DEBUG=(-g)
 [ "$MODE" = release ] && DEBUG=(-DNDEBUG)
 CXXFLAGS=(-std=c++20 -O2 "${DEBUG[@]}" -Wall -Wextra -Wno-unused-parameter -Iinclude -Isrc -Ithird_party
           -DSPKLIB_VERSION="\"$VERSION\"" -DSPKLIB_FIXTURES="\"$PWD/tests/fixtures\"" -mmacosx-version-min=13.0)
-SRCS=(src/sqlite.cpp src/capture_one.cpp src/library.cpp src/api.cpp)
-LIBS=(-lsqlite3 -framework CoreFoundation)
+SRCS=(src/sqlite.cpp src/capture_one.cpp src/library.cpp src/api.cpp src/system_trash.mm)
+LIBS=(-lsqlite3 -framework CoreFoundation -framework Foundation)
 
 build_arch() {
   local arch="$1" dir="$OUT/$1"
   mkdir -p "$dir/obj"
   local objs=()
   for s in "${SRCS[@]}"; do
-    local o="$dir/obj/$(basename "${s%.cpp}").o"
+    local o="$dir/obj/$(basename "${s%.*}").o"
     clang++ -arch "$arch" "${CXXFLAGS[@]}" -c "$s" -o "$o"
     objs+=("$o")
   done
